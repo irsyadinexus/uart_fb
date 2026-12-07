@@ -56,7 +56,7 @@ RESET   := \033[0m
 # Targets
 #===============================================================================
 
-.PHONY: all sim fast-sim veri-sim waves clean lint help
+.PHONY: all sim sim-vcd fast-sim rate-sim intr-sim veri-sim waves clean lint help
 
 # Create build directory
 $(BUILD_DIR):
@@ -80,6 +80,12 @@ sim: $(BUILD_DIR)/tb_uart.vvp
 	@echo "$(CYAN)Running full UART simulation...$(RESET)"
 	$(VVP) $<
 	@echo "$(GREEN)Simulation complete.$(RESET)"
+
+# Full simulation with a VCD waveform (about 3+ GB)
+sim-vcd: $(BUILD_DIR)/tb_uart.vvp
+	@echo "$(CYAN)Running full UART simulation with VCD...$(RESET)"
+	$(VVP) $< +VCD
+	@echo "$(GREEN)Simulation complete. Waveform: tb_uart.vcd$(RESET)"
 
 #===============================================================================
 # Parity error detection test (direct RX drive)
@@ -122,6 +128,14 @@ fast-sim: $(BUILD_DIR)/tb_uart_fast.vvp
 	@echo "$(GREEN)Fast simulation complete.$(RESET)"
 
 #===============================================================================
+# Baud-rate regression (all nine documented divisors)
+#===============================================================================
+rate-sim: $(BUILD_DIR)/tb_uart_rates.vvp
+	@echo "$(CYAN)Running UART rate regression...$(RESET)"
+	$(VVP) $<
+	@echo "$(GREEN)Rate regression complete.$(RESET)"
+
+#===============================================================================
 # Verilator C++ simulation
 #===============================================================================
 veri-sim:
@@ -149,15 +163,19 @@ veri-clean:
 #===============================================================================
 # Run all testbenches (except tb_uart full sim which is slow)
 #===============================================================================
-quick-check: fast-sim parity-sim loopback-parity-sim break-sim lint
+quick-check: fast-sim rate-sim parity-sim loopback-parity-sim break-sim intr-sim lint
 	@echo "$(GREEN)All quick checks passed!$(RESET)"
 
 #===============================================================================
 # View waveforms with GTKWave
 #===============================================================================
-waves: tb_uart.vcd
+waves:
+	@if [ ! -f tb_uart.vcd ]; then \
+		echo "$(YELLOW)tb_uart.vcd not found. Run 'make sim-vcd' first.$(RESET)"; \
+		exit 1; \
+	fi
 	@if command -v $(WAVE_VIEWER) > /dev/null 2>&1; then \
-		$(WAVE_VIEWER) $<; \
+		$(WAVE_VIEWER) tb_uart.vcd; \
 	else \
 		echo "$(YELLOW)GTKWave not found. Install it with:$(RESET)"; \
 		echo "  sudo apt-get install gtkwave"; \
@@ -233,10 +251,12 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  sim               Run iverilog simulation (all configs)"
+	@echo "  sim-vcd           Run full simulation and write tb_uart.vcd"
 	@echo "  coverage-sim      Run simulation with functional coverage"
 	@echo "  parity-sim        Run parity error test (direct RX)"
 	@echo "  loopback-parity-sim  Run loopback parity error test (full path)"
 	@echo "  break-sim         Run break detection test"
+	@echo "  rate-sim          Run all nine baud-rate divisors through loopback"
 	@echo "  quick-check       Run fast tests + lint (non-blocking check)"
 	@echo "  intr-sim          Run interrupt test"
 	@echo "  veri-sim          Run Verilator C++ testbench"

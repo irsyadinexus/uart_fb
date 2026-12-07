@@ -7,7 +7,7 @@
 // Each config tested with all-0, all-1, and random data (8 bytes each).
 //
 // Loopback mode: TXD -> RXD.
-// Waveforms: tb_uart.vcd
+// Waveforms: run with +VCD to write tb_uart.vcd
 //==============================================================================
 
 `timescale 1ns / 1ps
@@ -104,8 +104,10 @@ module tb_uart();
   // VCD Dump
   // ===========================================================================
   initial begin
-    $dumpfile("tb_uart.vcd");
-    $dumpvars(0, tb_uart);
+    if ($test$plusargs("VCD")) begin
+      $dumpfile("tb_uart.vcd");
+      $dumpvars(0, tb_uart);
+    end
   end
 
   // ===========================================================================
@@ -168,11 +170,9 @@ module tb_uart();
         if (framing_error) begin $display("[%0t] FRAMING ERROR", $time); ok = 1'b0; end
         if (parity_error)  begin $display("[%0t] PARITY ERROR",  $time); ok = 1'b0; end
 
-        // Compare received data
-        // RX stores data right-aligned. Shift-based comparison is equivalent
-        // for validation (both operands shift equally). Consumers should read
-        // rx_data directly without shifting — it is right-aligned.
-        if ((rx_data >> (8 - data_bits)) !== (val >> (8 - data_bits))) ok = 1'b0;
+        // rx_data is right-aligned and val is already masked by the caller,
+        // so compare the full value directly.
+        if (rx_data !== val) ok = 1'b0;
 
         rx_ready = 1'b0; @(posedge clk);
         wait_clks(3);
@@ -273,7 +273,7 @@ module tb_uart();
     $display("  Results: %0d PASS, %0d FAIL (out of %0d bytes)",
              pass_cnt, fail_cnt, pass_cnt + fail_cnt);
     $display("  Simulation time: %0t ns", $time);
-    $display("  Waveform: tb_uart.vcd");
+    $display("  Waveform: run 'make sim-vcd' for tb_uart.vcd");
     $display("========================================================");
 
     if (fail_cnt > 0) begin
@@ -291,6 +291,7 @@ module tb_uart();
       $display("██████████████████████████████████████████████████████");
     end
 
+    u_fcov.print_summary();
     #5000;
     $finish;
   end

@@ -114,31 +114,35 @@ module uart_fcov (
 
       // Track data×parity×stop cross coverage (compute index once)
       begin
-        int ci = cross_idx(cfg_data_bits, cfg_parity, cfg_stop_bits);
+        int ci;
+        ci = cross_idx(cfg_data_bits, cfg_parity, cfg_stop_bits);
         cfg_cross_dps[ci] <= cfg_cross_dps[ci] + 1;
       end
 
       // Track baud×data cross coverage (compute index once)
       begin
-        int bi  = baud_idx(cfg_baud_div);
-        int di  = (cfg_data_bits <= 3) ? cfg_data_bits : 3;
-        int bdi = bi * 4 + di;
+        int bi, di, bdi;
+        bi  = baud_idx(cfg_baud_div);
+        di  = (cfg_data_bits <= 3) ? cfg_data_bits : 3;
+        bdi = bi * 4 + di;
         cfg_cross_baud_data[bdi] <= cfg_cross_baud_data[bdi] + 1;
       end
 
       // Track baud×parity cross coverage
       begin
-        int bi  = baud_idx(cfg_baud_div);
-        int pi  = (cfg_parity <= 2) ? cfg_parity : 0;
-        int bpi = bi * 3 + pi;
+        int bi, pi, bpi;
+        bi  = baud_idx(cfg_baud_div);
+        pi  = (cfg_parity <= 2) ? cfg_parity : 0;
+        bpi = bi * 3 + pi;
         cfg_cross_baud_parity[bpi] <= cfg_cross_baud_parity[bpi] + 1;
       end
 
       // Track baud×stop cross coverage
       begin
-        int bi  = baud_idx(cfg_baud_div);
-        int si  = (cfg_stop_bits <= 2) ? cfg_stop_bits : 0;
-        int bsi = bi * 3 + si;
+        int bi, si, bsi;
+        bi  = baud_idx(cfg_baud_div);
+        si  = (cfg_stop_bits <= 2) ? cfg_stop_bits : 0;
+        bsi = bi * 3 + si;
         cfg_cross_baud_stop[bsi] <= cfg_cross_baud_stop[bsi] + 1;
       end
 
@@ -308,7 +312,8 @@ module uart_fcov (
         for (int d = 0; d < 4; d++) begin
           for (int p = 0; p < 3; p++) begin
             for (int s = 0; s < 3; s++) begin
-              int idx = d * 9 + p * 3 + s;
+              int idx;
+              idx = d * 9 + p * 3 + s;
               if (cfg_cross_dps[idx] == 0) begin
                 string pname;
                 if (p == 0) pname = "N";
@@ -452,8 +457,20 @@ module uart_fcov (
   // a simpler fallback for other testbenches that instantiate uart_fcov
   // but don't call print_summary() explicitly.
   final begin
+    int data_covered, par_covered, stop_covered, baud_covered;
     int cross_covered, bd_covered, bp_covered, bs_covered;
+    data_covered = 0; par_covered = 0; stop_covered = 0; baud_covered = 0;
     cross_covered = 0; bd_covered = 0; bp_covered = 0; bs_covered = 0;
+    for (int i = 0; i < 4; i++) begin
+      if (cfg_data_cnt[i] > 0) data_covered++;
+    end
+    for (int i = 0; i < 3; i++) begin
+      if (cfg_parity_cnt[i] > 0) par_covered++;
+      if (cfg_stop_cnt[i] > 0) stop_covered++;
+    end
+    for (int i = 0; i < 9; i++) begin
+      if (cfg_baud_cnt[i] > 0) baud_covered++;
+    end
     for (int i = 0; i < 36; i++) begin
       if (cfg_cross_dps[i] > 0) cross_covered++;
       if (cfg_cross_baud_data[i] > 0) bd_covered++;
@@ -463,15 +480,10 @@ module uart_fcov (
       if (cfg_cross_baud_stop[i] > 0) bs_covered++;
     end
     $display("");
-    $display("=== FCOV: data=%0d/4 par=%0d/3 stop=%0d/3 baud=%0d/9 " +
-             "dps=%0d/36 bd=%0d/36 bp=%0d/27 bs=%0d/27 " +
-             "errs=%0d/%0d/%0d/%0d irq=%0d tx=%0d rx=%0d ===",
-             (cfg_data_cnt[0]>0)+(cfg_data_cnt[1]>0)+(cfg_data_cnt[2]>0)+(cfg_data_cnt[3]>0),
-             (cfg_parity_cnt[0]>0)+(cfg_parity_cnt[1]>0)+(cfg_parity_cnt[2]>0),
-             (cfg_stop_cnt[0]>0)+(cfg_stop_cnt[1]>0)+(cfg_stop_cnt[2]>0),
-             (cfg_baud_cnt[0]>0)+(cfg_baud_cnt[1]>0)+(cfg_baud_cnt[2]>0)+(cfg_baud_cnt[3]>0)+
-             (cfg_baud_cnt[4]>0)+(cfg_baud_cnt[5]>0)+(cfg_baud_cnt[6]>0)+(cfg_baud_cnt[7]>0)+(cfg_baud_cnt[8]>0),
-             cross_covered, bd_covered, bp_covered, bs_covered,
+    $display("=== FCOV: data=%0d/4 par=%0d/3 stop=%0d/3 baud=%0d/9 dps=%0d/36 bd=%0d/36 bp=%0d/27 bs=%0d/27",
+             data_covered, par_covered, stop_covered, baud_covered,
+             cross_covered, bd_covered, bp_covered, bs_covered);
+    $display("           errs=%0d/%0d/%0d/%0d irq=%0d tx=%0d rx=%0d ===",
              framing_err_cnt, parity_err_cnt, overrun_err_cnt, break_cnt, irq_cnt,
              tx_transfer_cnt, rx_transfer_cnt);
   end

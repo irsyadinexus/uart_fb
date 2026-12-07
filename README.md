@@ -60,11 +60,11 @@ Examples for 50 MHz:
 ### Transmitter (`uart_tx.sv`)
 
 - **FSM**: `TX_IDLE` → `TX_START` → `TX_DATA` → `TX_PARITY` → `TX_STOP` → `TX_STOP_HALF` → `TX_IDLE`
-- **Timing**: All bit periods are clocked by `baud_x16_tick` using a deterministic 4-bit `bit_timer` (16 ticks per full bit period). This eliminates start-bit duration variability.
+- **Timing**: All bit periods are clocked by `baud_x16_tick` using a deterministic 4-bit `bit_timer` (16 ticks per full bit period). The timer resets on every state transition, including an off-tick IDLE-to-START transition. This removes the short-start-bit case.
 - **LSB-first serialization** with configurable data width (5 to 8 bits).
 - **Parity generation**: None, Even, Odd.
 - **Stop bits**: 1, 1.5 (using `TX_STOP_HALF` 8-tick period), or 2 stop bits.
-- **Double-buffered**: Byte latching with clean valid/ready handshake.
+- **Single holding register**: Byte latching with a valid/ready handshake. The transmitter does not accept a second byte while busy.
 
 ### Receiver (`uart_rx.sv`)
 
@@ -119,13 +119,14 @@ The test suite achieves **100% pass rate** across all modules with **zero lint w
 
 | Testbench | Simulator | Scope & Scenarios | Results |
 |:---|:---|:---|:---|
-| [`tb_uart.sv`](file:///home/user/RTL-VIBECODE/UART/uart_fb/tb/tb_uart.sv) | Icarus Verilog | Full 108 configurations (3 baud $\times$ 4 data $\times$ 3 parity $\times$ 3 stop) $\times$ 3 data patterns (All-0s, All-1s, LFSR random) = 2,592 bytes | **2,592 / 2,592 PASS** |
-| [`tb_uart_fast.sv`](file:///home/user/RTL-VIBECODE/UART/uart_fb/tb/tb_uart_fast.sv) | Icarus Verilog | Fast regression at 115200 baud covering all 36 frame format combinations | **360 / 360 PASS** |
-| [`tb_uart_parity.sv`](file:///home/user/RTL-VIBECODE/UART/uart_fb/tb/tb_uart_parity.sv) | Icarus Verilog | Direct RX injection of valid and corrupted parity bits across modes | **12 / 12 PASS** |
-| [`tb_uart_parity_loopback.sv`](file:///home/user/RTL-VIBECODE/UART/uart_fb/tb/tb_uart_parity_loopback.sv) | Icarus Verilog | Full-loopback serial error injection testing end-to-end detection | **12 / 12 PASS** |
-| [`tb_uart_break.sv`](file:///home/user/RTL-VIBECODE/UART/uart_fb/tb/tb_uart_break.sv) | Icarus Verilog | Break condition timing (150t vs 250t), W1C clear, back-to-back breaks, and 0x00 frame margin | **10 / 10 PASS** |
-| [`tb_uart_intr.sv`](file:///home/user/RTL-VIBECODE/UART/uart_fb/tb/tb_uart_intr.sv) | Icarus Verilog | Interrupt generation for RX ready, TX ready, error triggers, de-assertion, and mask toggles | **9 / 9 PASS** |
-| [`verilator/testbench.cpp`](file:///home/user/RTL-VIBECODE/UART/uart_fb/verilator/testbench.cpp) | Verilator C++ | High-speed C++ cycle-accurate simulation across 42 configurations | **2,016 / 2,016 PASS** |
+| [`tb_uart.sv`](tb/tb_uart.sv) | Icarus Verilog | Full 108 configurations (3 baud $\times$ 4 data $\times$ 3 parity $\times$ 3 stop) $\times$ 3 data patterns (All-0s, All-1s, LFSR random) = 2,592 bytes | **2,592 / 2,592 PASS** |
+| [`tb_uart_fast.sv`](tb/tb_uart_fast.sv) | Icarus Verilog | Fast regression at 115200 baud covering all 36 frame format combinations | **360 / 360 PASS** |
+| [`tb_uart_rates.sv`](tb/tb_uart_rates.sv) | Icarus Verilog | All nine documented divisors $\times$ 3 parity $\times$ 3 stop $\times$ 3 byte values | **243 / 243 PASS** |
+| [`tb_uart_parity.sv`](tb/tb_uart_parity.sv) | Icarus Verilog | Direct RX injection of valid and corrupted parity bits across modes | **12 / 12 PASS** |
+| [`tb_uart_parity_loopback.sv`](tb/tb_uart_parity_loopback.sv) | Icarus Verilog | Full-loopback serial error injection testing end-to-end detection | **12 / 12 PASS** |
+| [`tb_uart_break.sv`](tb/tb_uart_break.sv) | Icarus Verilog | Break condition timing (150t vs 250t), W1C clear, back-to-back breaks, and 0x00 frame margin | **10 / 10 PASS** |
+| [`tb_uart_intr.sv`](tb/tb_uart_intr.sv) | Icarus Verilog | Interrupt generation for RX ready, TX ready, error triggers, de-assertion, and mask toggles | **9 / 9 PASS** |
+| [`verilator/testbench.cpp`](verilator/testbench.cpp) | Verilator C++ | High-speed C++ cycle-accurate simulation across 42 configurations | **42 / 42 configs, 2,016 TX+RX byte checks** |
 | `make lint` | Verilator 5.x | Static code linting across all RTL files with strict flags | **0 warnings (CLEAN)** |
 
 ### 2. Functional Coverage Monitor (`uart_fcov.sv`)
@@ -140,9 +141,10 @@ A dedicated functional coverage monitor instrumented in simulation tracks:
 1. **Baud Rate Quantization**:
    - `uart_baud_gen.sv` divides the system clock by `ceil(cfg_baud_div / 16)`.
    - At 50 MHz and 115,200 baud, the ideal divisor is 434.03. Integer division produces `baud_div_16 = 28`, giving an actual baud rate of 111,607 baud (-3.12% offset).
-   - In internal loopback or matched IP pairs, this offset has zero effect because TX and RX share the identical timebase. When interfacing with external asynchronous hardware, a fractional baud accumulator is recommended to achieve < 0.1% frequency error.
+   - In internal loopback or matched IP pairs, this offset has zero effect because TX and RX share the identical timebase. A direct true-rate injection test at 434 clocks per bit passes for 0x00 and 0xFF. The last data sample lands near 79% of its bit, so the margin is about 0.21 bit. A fractional baud accumulator is still recommended for external links.
 2. **Deterministic Start Bit**:
-   - Earlier revisions used `baud_tick` directly for TX_START, causing start bit width jitter depending on when `tx_valid` was asserted. The current implementation clocks all TX states via `baud_x16_tick` with an internal 16-tick counter, guaranteeing bit period fidelity.
+   - The first version reset `bit_timer` only on `baud_x16_tick`. An IDLE-to-START transition on a non-tick cycle kept the old count and produced a short start bit. At 460800 and 921600 this caused 21 loopback failures each.
+   - The timer now resets on every state transition, independent of `baud_x16_tick`. `tb_uart_rates.sv` covers all nine documented divisors and passes 243 of 243 transfers.
 3. **Synthesis & Portability**:
    - Synchronous design with asynchronous active-low reset (`rst_n`).
    - Clean combinational logic with `always_comb` avoiding latch inference.
@@ -160,11 +162,17 @@ A dedicated functional coverage monitor instrumented in simulation tracks:
 ### Make Targets
 
 ```bash
-# Run full simulation matrix (108 configs)
+# Run full simulation matrix (108 configs, no waveform)
 make sim
+
+# Run full simulation and write tb_uart.vcd (about 3+ GB)
+make sim-vcd
 
 # Run fast simulation (115200 baud only)
 make fast-sim
+
+# Run all nine baud-rate divisors through loopback
+make rate-sim
 
 # Run specialized error and interrupt testbenches
 make parity-sim
@@ -178,7 +186,7 @@ make veri-sim
 # Run static lint check
 make lint
 
-# Run quick checks (fast-sim, parity, loopback, break, lint)
+# Run quick checks (fast, rate, parity, loopback, break, interrupt, lint)
 make quick-check
 
 # Clean build artifacts
@@ -205,6 +213,7 @@ uart_fb/
 ├── tb/
 │   ├── tb_uart.sv                # Full 108-configuration testbench
 │   ├── tb_uart_fast.sv           # Fast 115200 baud regression testbench
+│   ├── tb_uart_rates.sv          # Nine-divisor baud-rate regression testbench
 │   ├── tb_uart_parity.sv         # Direct RX parity error testbench
 │   ├── tb_uart_parity_loopback.sv# Loopback parity error injection testbench
 │   ├── tb_uart_break.sv          # Break condition testbench

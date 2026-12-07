@@ -152,6 +152,12 @@ module uart_rx (
   end
 
   // ===========================================================================
+  // FSM State Declaration
+  // ===========================================================================
+  // Declared before the glitch filter because the filter reads `state`.
+  rx_state_t state, next_state;
+
+  // ===========================================================================
   // Glitch Filter: 4 consecutive samples, at least 3 must be low
   // ===========================================================================
   logic [3:0] glitch_shift;
@@ -166,10 +172,8 @@ module uart_rx (
                         glitch_shift[2] + glitch_shift[3]) <= 1;
 
   // ===========================================================================
-  // FSM State & Signals
+  // FSM Signals
   // ===========================================================================
-  rx_state_t state, next_state;
-
   logic [7:0] shift_reg;
   logic [3:0] bit_cnt;
   logic [4:0] sample_cnt;

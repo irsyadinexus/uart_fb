@@ -45,6 +45,11 @@ module tb_uart_fast();
     int timeout;
     ok = 1'b1;
 
+    // Clear any stale rx_valid from the previous frame. The previous
+    // call leaves rx_ready low, so rx_valid would otherwise stay high.
+    rx_ready = 1'b1;
+    @(posedge clk);
+
     timeout = 100000;
     while (!tx_ready && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
     if (timeout > 0) begin
@@ -53,23 +58,19 @@ module tb_uart_fast();
       timeout = 200000;
       while (!rx_valid && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
       if (timeout > 0) begin
-      if (framing_error) begin $display("  FRAMING ERROR"); ok = 1'b0; end
-      if (parity_error)  begin $display("  PARITY ERROR");  ok = 1'b0; end
-      // NOTE: Shift-based comparison is used here instead of mask-based because
-      // Icarus verilog vvp mis-handles `int` parameters in `automatic` tasks in
-      // certain contexts (mask expression `(val & ((1<<N)-1))` computes N=0
-      // despite correct `data_bits` being passed). The shift comparison is
-      // mathematically equivalent for right-aligned data since both operands
-      // are shifted equally. The 108-config tb_uart.sv (non-automatic task)
-      // uses the proper mask comparison.
-      // Consumers should read rx_data directly without shifting — it is right-aligned.
-      if ((rx_data >> (8 - data_bits)) !== (val >> (8 - data_bits))) ok = 1'b0;
-      rx_ready = 1'b0; @(posedge clk);
-      wait_clks(3);
-    end else begin
-      $display("  TIMEOUT rx_valid (data_bits=%d val=0x%02x)", data_bits, val);
-      ok = 1'b0;
-    end
+        if (framing_error) begin $display("  FRAMING ERROR"); ok = 1'b0; end
+        if (parity_error)  begin $display("  PARITY ERROR");  ok = 1'b0; end
+
+        // rx_data is right-aligned and val is already masked by the caller,
+        // so compare the full value directly.
+        if (rx_data !== val) ok = 1'b0;
+
+        rx_ready = 1'b0; @(posedge clk);
+        wait_clks(3);
+      end else begin
+        $display("  TIMEOUT rx_valid (data_bits=%d val=0x%02x)", data_bits, val);
+        ok = 1'b0;
+      end
     end else begin
       $display("  TIMEOUT tx_ready (data_bits=%d val=0x%02x)", data_bits, val);
       ok = 1'b0;
@@ -87,9 +88,13 @@ module tb_uart_fast();
 
   initial begin
     integer da, pa, st, i;
-    integer total = 0, pass = 0, fail = 0;
+    integer total, pass, fail;
     logic ok;
     logic [7:0] tx_val, max_val;
+
+    total = 0;
+    pass  = 0;
+    fail  = 0;
 
     $display("=== UART FAST VERIFICATION (115200 baud only) ===");
     $display("Configs: 4 data × 3 parity × 3 stop = 36 configs");
@@ -103,7 +108,8 @@ module tb_uart_fast();
     $display("[%0t] Reset complete, tx_ready=%b", $time, tx_ready);
 
     for (da = 0; da < 4; da++) begin
-      int cur_data = da + 5;
+      int cur_data;
+      cur_data = da + 5;
       for (pa = 0; pa < 3; pa++) begin
         for (st = 0; st < 3; st++) begin
           cfg_data_bits = da; cfg_parity = pa; cfg_stop_bits = st;

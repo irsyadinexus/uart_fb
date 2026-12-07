@@ -114,11 +114,14 @@ module uart_tx (
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       bit_timer <= '0;
+    end else if (state != next_state) begin
+      // Reset on every state transition, including IDLE -> START.
+      // This reset must not be gated by baud_x16_tick. An off-tick
+      // IDLE -> START transition would otherwise keep the old count
+      // and produce a short start bit.
+      bit_timer <= '0;
     end else if (baud_x16_tick) begin
-      // Reset on any state transition (state about to change)
-      if (state != next_state)
-        bit_timer <= '0;
-      else if (32'(bit_timer) >= OVERSAMPLE_RATIO - 1)
+      if (32'(bit_timer) >= OVERSAMPLE_RATIO - 1)
         bit_timer <= '0;
       else
         bit_timer <= bit_timer + 1;
