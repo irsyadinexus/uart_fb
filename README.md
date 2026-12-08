@@ -26,14 +26,18 @@ A fully synthesizable Universal Asynchronous Receiver-Transmitter (UART) control
   - 32-bit APB4 data bus, 12-bit address, `PSTRB`, `PPROT`, `PREADY`, `PSLVERR`
   - Byte-strobe writes, TX wait states, RX read side effect
   - 8-register map for data, status, interrupts, baud, format, and error clear
-- **Simple host handshake** (`valid`/`ready`) underneath the APB4 wrapper
+- **AXI4-Lite slave wrapper** (`uart_axi.sv`):
+  - 32-bit AXI4-Lite, 12-bit address, `WSTRB`, `AWPROT`/`ARPROT`, `BRESP`/`RRESP`
+  - Independent AW/W channels, TX wait states, RX read side effect
+  - Same 8-register map as the APB4 wrapper
+- **Simple host handshake** (`valid`/`ready`) underneath both wrappers
 
 ---
 
 ## Architecture
 
 ```
-uart_apb (APB4 slave wrapper)
+uart_apb (APB4) / uart_axi (AXI4-Lite)
 └── uart_top
     ├── uart_baud_gen — Baud rate generation (1x baud_tick + 16x baud_x16_tick)
     ├── uart_tx       — Transmitter FSM (deterministic 16-tick timing per bit)
@@ -163,6 +167,43 @@ Examples for 50 MHz:
 
 ---
 
+## AXI4-Lite Wrapper (`uart_axi.sv`)
+
+`uart_axi` is a 32-bit AXI4-Lite slave with a 12-bit byte address (4 KB window). It exposes the same register map as the APB4 wrapper.
+
+### AXI4-Lite Interface
+
+| Signal | Direction | Description |
+|:---|:---|:---|
+| `ACLK`, `ARESETn` | Input | Clock and active-low asynchronous reset. |
+| `AWADDR[11:0]`, `AWPROT[2:0]`, `AWVALID` | Input | Write address channel. |
+| `AWREADY` | Output | Write address accepted. |
+| `WDATA[31:0]`, `WSTRB[3:0]`, `WVALID` | Input | Write data channel. Byte strobes are honored. |
+| `WREADY` | Output | Write data accepted. |
+| `BRESP[1:0]`, `BVALID` | Output | Write response. `OKAY` or `SLVERR`. |
+| `BREADY` | Input | Write response accepted. |
+| `ARADDR[11:0]`, `ARPROT[2:0]`, `ARVALID` | Input | Read address channel. |
+| `ARREADY` | Output | Read address accepted. |
+| `RDATA[31:0]`, `RRESP[1:0]`, `RVALID` | Output | Read data and response. |
+| `RREADY` | Input | Read data accepted. |
+| `txd`, `rxd` | Output/Input | UART serial interface. |
+
+### AXI4-Lite Compliance
+
+- One outstanding write and one outstanding read.
+- AW and W are accepted independently and in any order.
+- `AWREADY`, `WREADY`, and `ARREADY` do not depend combinationally on the VALID inputs.
+- `BVALID` and `RVALID` do not depend combinationally on `BREADY` and `RREADY`.
+- `BVALID` is asserted only after both AW and W complete. `RVALID` is asserted only after AR completes.
+- `BRESP` and `RRESP` use `OKAY` for mapped accesses and `SLVERR` for unmapped or misaligned accesses.
+- `WSTRB` controls byte writes. `AWPROT` and `ARPROT` are accepted and ignored.
+- `TXDATA` writes wait for `tx_ready`. `RXDATA` reads consume the received byte.
+- Read data and response are held stable while `RVALID` waits for `RREADY`.
+
+`tb/tb_uart_axi.sv` checks the register map, `WSTRB`, write wait states, read side effect, interrupt status, error clear, `SLVERR`, AW/W ordering, and AXI4-Lite response rules.
+
+---
+
 ## Comprehensive Project & Architecture Analysis
 
 ### 1. Verification Coverage & Testbench Matrix
@@ -179,6 +220,7 @@ The test suite achieves **100% pass rate** across all modules with **zero lint w
 | [`tb_uart_break.sv`](tb/tb_uart_break.sv) | Icarus Verilog | Break condition timing (150t vs 250t), W1C clear, back-to-back breaks, and 0x00 frame margin | **10 / 10 PASS** |
 | [`tb_uart_intr.sv`](tb/tb_uart_intr.sv) | Icarus Verilog | Interrupt generation for RX ready, TX ready, error triggers, de-assertion, and mask toggles | **9 / 9 PASS** |
 | [`tb_uart_apb.sv`](tb/tb_uart_apb.sv) | Icarus Verilog | APB4 register map, `PSTRB`, TX wait states, RX read side effect, interrupt status, error W1C, `PSLVERR`, and protocol monitor | **54 / 54 PASS** |
+| [`tb_uart_axi.sv`](tb/tb_uart_axi.sv) | Icarus Verilog | AXI4-Lite register map, `WSTRB`, TX wait states, RX read side effect, interrupt status, error W1C, `SLVERR`, AW/W ordering, and protocol monitor | **60 / 60 PASS** |
 | [`verilator/testbench.cpp`](verilator/testbench.cpp) | Verilator C++ | High-speed C++ cycle-accurate simulation across 42 configurations | **42 / 42 configs, 2,016 TX+RX byte checks** |
 | `make lint` | Verilator 5.x | Static code linting across all RTL files with strict flags | **0 warnings (CLEAN)** |
 
@@ -230,6 +272,9 @@ make rate-sim
 # Run the APB4 wrapper test
 make apb-sim
 
+# Run the AXI4-Lite wrapper test
+make axi-sim
+
 # Run specialized error and interrupt testbenches
 make parity-sim
 make loopback-parity-sim
@@ -242,7 +287,7 @@ make veri-sim
 # Run static lint check
 make lint
 
-# Run quick checks (fast, rate, APB, parity, loopback, break, interrupt, lint)
+# Run quick checks (fast, rate, APB, AXI, parity, loopback, break, interrupt, lint)
 make quick-check
 
 # Clean build artifacts
@@ -266,6 +311,7 @@ uart_fb/
 │   ├── uart_rx.sv                # UART receiver with 16x oversampling
 │   ├── uart_top.sv               # Top-level integration & interrupt controller
 │   ├── uart_apb.sv               # APB4 slave wrapper and register map
+│   ├── uart_axi.sv               # AXI4-Lite slave wrapper and register map
 │   └── uart_top_verilator.sv     # Verilator loopback wrapper
 ├── tb/
 │   ├── tb_uart.sv                # Full 108-configuration testbench
@@ -276,6 +322,7 @@ uart_fb/
 │   ├── tb_uart_break.sv          # Break condition testbench
 │   ├── tb_uart_intr.sv           # Interrupt testbench
 │   ├── tb_uart_apb.sv            # APB4 wrapper testbench
+│   ├── tb_uart_axi.sv            # AXI4-Lite wrapper testbench
 │   └── uart_fcov.sv              # Functional coverage monitor
 └── verilator/
     └── testbench.cpp             # Verilator C++ testbench
@@ -286,6 +333,6 @@ uart_fb/
 ## Roadmap & BMC Deployment Recommendations
 
 1. **Hardware FIFOs**: Add 16-byte or 64-byte parameterizable TX/RX FIFOs with programmable watermark interrupt triggers.
-2. **AXI4-Lite Wrapper**: The APB4 wrapper is complete. Add an AXI4-Lite slave wrapper for SoCs that do not provide APB.
+2. **Full AXI4 Wrapper**: The APB4 and AXI4-Lite wrappers are complete. Add an AXI4 wrapper with IDs and burst support if a wider interconnect is needed.
 3. **Fractional Baud Rate Generator**: Implement a 16-bit phase accumulator to reduce baud frequency error below 0.1% across all standard baud rates.
 4. **Hardware Flow Control**: Add RTS/CTS and DTR/DSR handshake pins.

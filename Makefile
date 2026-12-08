@@ -30,7 +30,8 @@ TX_FILE     := $(RTL_DIR)/uart_tx.sv
 RX_FILE     := $(RTL_DIR)/uart_rx.sv
 TOP_FILE    := $(RTL_DIR)/uart_top.sv
 APB_FILE    := $(RTL_DIR)/uart_apb.sv
-RTL_ORDERED := $(PKG_FILE) $(BAUD_FILE) $(TX_FILE) $(RX_FILE) $(TOP_FILE) $(APB_FILE)
+AXI_FILE    := $(RTL_DIR)/uart_axi.sv
+RTL_ORDERED := $(PKG_FILE) $(BAUD_FILE) $(TX_FILE) $(RX_FILE) $(TOP_FILE) $(APB_FILE) $(AXI_FILE)
 
 # All RTL files for Verilator (includes Verilator wrapper)
 VERI_RTL    := $(RTL_ORDERED) $(RTL_DIR)/uart_top_verilator.sv
@@ -57,7 +58,7 @@ RESET   := \033[0m
 # Targets
 #===============================================================================
 
-.PHONY: all sim sim-vcd fast-sim rate-sim apb-sim intr-sim veri-sim waves clean lint help
+.PHONY: all sim sim-vcd fast-sim rate-sim apb-sim axi-sim intr-sim veri-sim waves clean lint help
 
 # Create build directory
 $(BUILD_DIR):
@@ -145,6 +146,14 @@ apb-sim: $(BUILD_DIR)/tb_uart_apb.vvp
 	@echo "$(GREEN)APB4 test complete.$(RESET)"
 
 #===============================================================================
+# AXI4-Lite wrapper test
+#===============================================================================
+axi-sim: $(BUILD_DIR)/tb_uart_axi.vvp
+	@echo "$(CYAN)Running AXI4-Lite wrapper test...$(RESET)"
+	$(VVP) $<
+	@echo "$(GREEN)AXI4-Lite test complete.$(RESET)"
+
+#===============================================================================
 # Verilator C++ simulation
 #===============================================================================
 veri-sim:
@@ -172,7 +181,7 @@ veri-clean:
 #===============================================================================
 # Run all testbenches (except tb_uart full sim which is slow)
 #===============================================================================
-quick-check: fast-sim rate-sim apb-sim parity-sim loopback-parity-sim break-sim intr-sim lint
+quick-check: fast-sim rate-sim apb-sim axi-sim parity-sim loopback-parity-sim break-sim intr-sim lint
 	@echo "$(GREEN)All quick checks passed!$(RESET)"
 
 #===============================================================================
@@ -218,6 +227,15 @@ apb-waves: tb_uart_apb.vcd
 		echo "  brew install gtkwave"; \
 	fi
 
+axi-waves: tb_uart_axi.vcd
+	@if command -v $(WAVE_VIEWER) > /dev/null 2>&1; then \
+		$(WAVE_VIEWER) $<; \
+	else \
+		echo "$(YELLOW)GTKWave not found. Install it with:$(RESET)"; \
+		echo "  sudo apt-get install gtkwave"; \
+		echo "  brew install gtkwave"; \
+	fi
+
 #===============================================================================
 # View Verilator waveforms
 #===============================================================================
@@ -234,7 +252,10 @@ veri-waves: tb_uart_verilator.vcd
 lint:
 	@if command -v verilator > /dev/null 2>&1; then \
 		echo "$(CYAN)Running Verilator lint...$(RESET)"; \
-		verilator --lint-only -Wall -I$(RTL_DIR) $(RTL_ORDERED) 2>&1; \
+		for top in uart_top uart_apb uart_axi; do \
+			echo "  lint $$top"; \
+			verilator --lint-only -Wall -I$(RTL_DIR) --top-module $$top $(RTL_ORDERED) || exit 1; \
+		done; \
 	else \
 		echo "$(YELLOW)Verilator not found. Install it for lint support.$(RESET)"; \
 	fi
@@ -276,6 +297,7 @@ help:
 	@echo "  break-sim         Run break detection test"
 	@echo "  rate-sim          Run all nine baud-rate divisors through loopback"
 	@echo "  apb-sim           Run the APB4 wrapper test"
+	@echo "  axi-sim           Run the AXI4-Lite wrapper test"
 	@echo "  quick-check       Run fast tests + lint (non-blocking check)"
 	@echo "  intr-sim          Run interrupt test"
 	@echo "  veri-sim          Run Verilator C++ testbench"
@@ -283,6 +305,7 @@ help:
 	@echo "  parity-waves      View direct-RX parity test waveform"
 	@echo "  loopback-parity-waves  View loopback parity test waveform"
 	@echo "  apb-waves         View APB4 wrapper test waveform"
+	@echo "  axi-waves         View AXI4-Lite wrapper test waveform"
 	@echo "  veri-waves        View Verilator waveforms (requires GTKWave)"
 	@echo "  lint              Run lint check (requires Verilator)"
 	@echo "  clean             Remove build artifacts"
