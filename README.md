@@ -22,18 +22,23 @@ A fully synthesizable Universal Asynchronous Receiver-Transmitter (UART) control
 - **Interrupt Controller**:
   - Maskable interrupt output (`irq`)
   - Configurable enables: `int_en_rx` (data available), `int_en_tx` (TX ready), `int_en_err` (any error flag)
-- **Simple handshake interface** (`valid`/`ready`) suitable for bridging to APB, AXI4-Lite, or BMC register maps
+- **APB4 slave wrapper** (`uart_apb.sv`):
+  - 32-bit APB4 data bus, 12-bit address, `PSTRB`, `PPROT`, `PREADY`, `PSLVERR`
+  - Byte-strobe writes, TX wait states, RX read side effect
+  - 8-register map for data, status, interrupts, baud, format, and error clear
+- **Simple host handshake** (`valid`/`ready`) underneath the APB4 wrapper
 
 ---
 
 ## Architecture
 
 ```
-uart_top
-├── uart_baud_gen    — Baud rate generation (1x baud_tick + 16x baud_x16_tick)
-├── uart_tx          — Transmitter FSM (deterministic 16-tick timing per bit)
-├── uart_rx          — Receiver FSM (glitch filter + 16x oversampling + W1C error logic)
-└── Interrupt Logic  — Maskable combinatorial IRQ generator
+uart_apb (APB4 slave wrapper)
+└── uart_top
+    ├── uart_baud_gen — Baud rate generation (1x baud_tick + 16x baud_x16_tick)
+    ├── uart_tx       — Transmitter FSM (deterministic 16-tick timing per bit)
+    ├── uart_rx       — Receiver FSM (glitch filter + 16x oversampling + W1C error logic)
+    └── Interrupt Logic — Maskable combinatorial IRQ generator
 ```
 
 ### Baud Rate Generator (`uart_baud_gen.sv`)
@@ -111,6 +116,53 @@ Examples for 50 MHz:
 
 ---
 
+## APB4 Wrapper (`uart_apb.sv`)
+
+`uart_apb` is a 32-bit APB4 slave with a 12-bit byte address (4 KB window). It wraps `uart_top` and exposes the UART through a register map.
+
+### APB4 Interface
+
+| Signal | Direction | Description |
+|:---|:---|:---|
+| `PCLK` | Input | APB clock. This is also the UART clock. |
+| `PRESETn` | Input | Active-low asynchronous reset. |
+| `PSEL`, `PENABLE` | Input | APB select and enable. |
+| `PWRITE` | Input | Write when high, read when low. |
+| `PADDR[11:0]` | Input | Byte address. |
+| `PWDATA[31:0]` | Input | Write data. |
+| `PSTRB[3:0]` | Input | Byte write strobes. Honored for writable registers. |
+| `PPROT[2:0]` | Input | Protection attributes. Accepted and ignored. |
+| `PREADY` | Output | High when the access completes. Low during TX wait states. |
+| `PRDATA[31:0]` | Output | Read data. Valid in the access phase. |
+| `PSLVERR` | Output | High for unmapped or misaligned accesses. |
+
+### Register Map
+
+| Offset | Name | Access | Description |
+|:---|:---|:---|:---|
+| `0x000` | `RXDATA` | RO | `[7:0]` received byte. A read consumes the byte by asserting `rx_ready`. |
+| `0x004` | `TXDATA` | WO | `[7:0]` transmit byte. The access waits for `tx_ready`. `PSTRB[0]` must be set. |
+| `0x008` | `STATUS` | RO | `[0]` tx_ready, `[1]` tx_busy, `[2]` rx_valid, `[3]` rx_busy, `[4]` framing, `[5]` parity, `[6]` overrun, `[7]` break, `[8]` irq. |
+| `0x00C` | `INT_EN` | RW | `[0]` RX, `[1]` TX, `[2]` error interrupt enables. |
+| `0x010` | `BAUD_DIV` | RW | `[15:0]` baud divisor. Reset value is 434 (115200 baud at 50 MHz). |
+| `0x014` | `FORMAT` | RW | `[2:0]` data bits, `[4:3]` parity, `[6:5]` stop bits. Reset value is 8N1. |
+| `0x018` | `ERROR_CLR` | W1C / RO | Read returns `[3:0]` error flags. Write a nonzero value to bits `[3:0]` to clear all UART error flags. |
+| `0x01C` | `ID` | RO | `0x55415254` ("UART"). |
+
+### APB4 Compliance
+
+- `PREADY` is low outside the access phase and can insert wait states for TX writes.
+- `PRDATA` and `PSLVERR` are valid only in the completing access cycle.
+- `PSLVERR` is asserted only with `PSEL`, `PENABLE`, and `PREADY` high. It flags unmapped and misaligned addresses.
+- `PSTRB` controls byte writes to the writable registers. `PPROT` is accepted and ignored.
+- `RXDATA` has a read side effect that consumes the received byte.
+- `TXDATA` waits for `tx_ready`, so the APB master never drops a byte.
+- Reserved `FORMAT` encodings are clamped in the register file.
+
+`tb/tb_uart_apb.sv` checks the register map, byte strobes, wait states, read side effect, interrupt status, error clear, `PSLVERR`, and APB4 response rules.
+
+---
+
 ## Comprehensive Project & Architecture Analysis
 
 ### 1. Verification Coverage & Testbench Matrix
@@ -126,6 +178,7 @@ The test suite achieves **100% pass rate** across all modules with **zero lint w
 | [`tb_uart_parity_loopback.sv`](tb/tb_uart_parity_loopback.sv) | Icarus Verilog | Full-loopback serial error injection testing end-to-end detection | **12 / 12 PASS** |
 | [`tb_uart_break.sv`](tb/tb_uart_break.sv) | Icarus Verilog | Break condition timing (150t vs 250t), W1C clear, back-to-back breaks, and 0x00 frame margin | **10 / 10 PASS** |
 | [`tb_uart_intr.sv`](tb/tb_uart_intr.sv) | Icarus Verilog | Interrupt generation for RX ready, TX ready, error triggers, de-assertion, and mask toggles | **9 / 9 PASS** |
+| [`tb_uart_apb.sv`](tb/tb_uart_apb.sv) | Icarus Verilog | APB4 register map, `PSTRB`, TX wait states, RX read side effect, interrupt status, error W1C, `PSLVERR`, and protocol monitor | **54 / 54 PASS** |
 | [`verilator/testbench.cpp`](verilator/testbench.cpp) | Verilator C++ | High-speed C++ cycle-accurate simulation across 42 configurations | **42 / 42 configs, 2,016 TX+RX byte checks** |
 | `make lint` | Verilator 5.x | Static code linting across all RTL files with strict flags | **0 warnings (CLEAN)** |
 
@@ -174,6 +227,9 @@ make fast-sim
 # Run all nine baud-rate divisors through loopback
 make rate-sim
 
+# Run the APB4 wrapper test
+make apb-sim
+
 # Run specialized error and interrupt testbenches
 make parity-sim
 make loopback-parity-sim
@@ -186,7 +242,7 @@ make veri-sim
 # Run static lint check
 make lint
 
-# Run quick checks (fast, rate, parity, loopback, break, interrupt, lint)
+# Run quick checks (fast, rate, APB, parity, loopback, break, interrupt, lint)
 make quick-check
 
 # Clean build artifacts
@@ -209,6 +265,7 @@ uart_fb/
 │   ├── uart_tx.sv                # UART transmitter FSM
 │   ├── uart_rx.sv                # UART receiver with 16x oversampling
 │   ├── uart_top.sv               # Top-level integration & interrupt controller
+│   ├── uart_apb.sv               # APB4 slave wrapper and register map
 │   └── uart_top_verilator.sv     # Verilator loopback wrapper
 ├── tb/
 │   ├── tb_uart.sv                # Full 108-configuration testbench
@@ -218,6 +275,7 @@ uart_fb/
 │   ├── tb_uart_parity_loopback.sv# Loopback parity error injection testbench
 │   ├── tb_uart_break.sv          # Break condition testbench
 │   ├── tb_uart_intr.sv           # Interrupt testbench
+│   ├── tb_uart_apb.sv            # APB4 wrapper testbench
 │   └── uart_fcov.sv              # Functional coverage monitor
 └── verilator/
     └── testbench.cpp             # Verilator C++ testbench
@@ -228,6 +286,6 @@ uart_fb/
 ## Roadmap & BMC Deployment Recommendations
 
 1. **Hardware FIFOs**: Add 16-byte or 64-byte parameterizable TX/RX FIFOs with programmable watermark interrupt triggers.
-2. **Bus Interface Wrapper**: Integrate standard APB3/APB4 or AXI4-Lite slave wrapper for seamless connection to BMC SoC interconnects.
+2. **AXI4-Lite Wrapper**: The APB4 wrapper is complete. Add an AXI4-Lite slave wrapper for SoCs that do not provide APB.
 3. **Fractional Baud Rate Generator**: Implement a 16-bit phase accumulator to reduce baud frequency error below 0.1% across all standard baud rates.
 4. **Hardware Flow Control**: Add RTS/CTS and DTR/DSR handshake pins.

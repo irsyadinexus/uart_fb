@@ -29,7 +29,8 @@ BAUD_FILE   := $(RTL_DIR)/uart_baud_gen.sv
 TX_FILE     := $(RTL_DIR)/uart_tx.sv
 RX_FILE     := $(RTL_DIR)/uart_rx.sv
 TOP_FILE    := $(RTL_DIR)/uart_top.sv
-RTL_ORDERED := $(PKG_FILE) $(BAUD_FILE) $(TX_FILE) $(RX_FILE) $(TOP_FILE)
+APB_FILE    := $(RTL_DIR)/uart_apb.sv
+RTL_ORDERED := $(PKG_FILE) $(BAUD_FILE) $(TX_FILE) $(RX_FILE) $(TOP_FILE) $(APB_FILE)
 
 # All RTL files for Verilator (includes Verilator wrapper)
 VERI_RTL    := $(RTL_ORDERED) $(RTL_DIR)/uart_top_verilator.sv
@@ -56,7 +57,7 @@ RESET   := \033[0m
 # Targets
 #===============================================================================
 
-.PHONY: all sim sim-vcd fast-sim rate-sim intr-sim veri-sim waves clean lint help
+.PHONY: all sim sim-vcd fast-sim rate-sim apb-sim intr-sim veri-sim waves clean lint help
 
 # Create build directory
 $(BUILD_DIR):
@@ -136,6 +137,14 @@ rate-sim: $(BUILD_DIR)/tb_uart_rates.vvp
 	@echo "$(GREEN)Rate regression complete.$(RESET)"
 
 #===============================================================================
+# APB4 wrapper test
+#===============================================================================
+apb-sim: $(BUILD_DIR)/tb_uart_apb.vvp
+	@echo "$(CYAN)Running APB4 wrapper test...$(RESET)"
+	$(VVP) $<
+	@echo "$(GREEN)APB4 test complete.$(RESET)"
+
+#===============================================================================
 # Verilator C++ simulation
 #===============================================================================
 veri-sim:
@@ -163,7 +172,7 @@ veri-clean:
 #===============================================================================
 # Run all testbenches (except tb_uart full sim which is slow)
 #===============================================================================
-quick-check: fast-sim rate-sim parity-sim loopback-parity-sim break-sim intr-sim lint
+quick-check: fast-sim rate-sim apb-sim parity-sim loopback-parity-sim break-sim intr-sim lint
 	@echo "$(GREEN)All quick checks passed!$(RESET)"
 
 #===============================================================================
@@ -192,6 +201,15 @@ parity-waves: tb_uart_parity.vcd
 	fi
 
 loopback-parity-waves: tb_uart_parity_loopback.vcd
+	@if command -v $(WAVE_VIEWER) > /dev/null 2>&1; then \
+		$(WAVE_VIEWER) $<; \
+	else \
+		echo "$(YELLOW)GTKWave not found. Install it with:$(RESET)"; \
+		echo "  sudo apt-get install gtkwave"; \
+		echo "  brew install gtkwave"; \
+	fi
+
+apb-waves: tb_uart_apb.vcd
 	@if command -v $(WAVE_VIEWER) > /dev/null 2>&1; then \
 		$(WAVE_VIEWER) $<; \
 	else \
@@ -257,12 +275,14 @@ help:
 	@echo "  loopback-parity-sim  Run loopback parity error test (full path)"
 	@echo "  break-sim         Run break detection test"
 	@echo "  rate-sim          Run all nine baud-rate divisors through loopback"
+	@echo "  apb-sim           Run the APB4 wrapper test"
 	@echo "  quick-check       Run fast tests + lint (non-blocking check)"
 	@echo "  intr-sim          Run interrupt test"
 	@echo "  veri-sim          Run Verilator C++ testbench"
 	@echo "  waves             View iverilog waveforms (requires GTKWave)"
 	@echo "  parity-waves      View direct-RX parity test waveform"
 	@echo "  loopback-parity-waves  View loopback parity test waveform"
+	@echo "  apb-waves         View APB4 wrapper test waveform"
 	@echo "  veri-waves        View Verilator waveforms (requires GTKWave)"
 	@echo "  lint              Run lint check (requires Verilator)"
 	@echo "  clean             Remove build artifacts"
