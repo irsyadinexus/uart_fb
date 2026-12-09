@@ -2,6 +2,8 @@
 
 A fully synthesizable Universal Asynchronous Receiver-Transmitter (UART) controller designed for server Baseboard Management Controller (BMC) applications (such as serial debug consoles and Serial-Over-LAN).
 
+**Current release: [v0.2.0](https://github.com/irsyadinexus/uart_fb/releases/tag/v0.2.0)** — exact programmed baud rate, 16-byte TX/RX FIFOs, frame-coherent configuration, per-bit error clear.
+
 ## Features
 
 - **Runtime configurable frame format** (via control signals):
@@ -10,6 +12,8 @@ A fully synthesizable Universal Asynchronous Receiver-Transmitter (UART) control
   - Parity: None, Even, Odd
   - Stop bits: 1, 1.5, 2
 - **Full-duplex operation** with independent TX and RX paths
+- **16-byte TX and RX FIFOs** (first-word-fall-through) with programmable watermark
+  interrupts and live fill counts; TX writes do not wait unless the FIFO is full
 - **16x oversampling receiver** with center-aligned bit sampling
 - **4-cycle glitch filter** on start bit detection (noise immunity)
 - **2-stage metastability synchronizer** on RXD input
@@ -18,7 +22,7 @@ A fully synthesizable Universal Asynchronous Receiver-Transmitter (UART) control
   - Parity error (even/odd parity mismatch)
   - Overrun error (new byte received before previous byte acknowledged)
   - Break condition detection (line low $\ge 200$ oversample ticks / $\approx 12.5$ bit periods)
-  - Sticky Write-1-to-Clear (W1C) error flag clearing via `clr_errors`
+  - Sticky per-bit Write-1-to-Clear (W1C) error flags (`clr_errors[3:0]`: framing, parity, overrun, break)
 - **Interrupt Controller**:
   - Maskable interrupt output (`irq`)
   - Configurable enables: `int_en_rx` (RX FIFO watermark), `int_en_tx` (TX FIFO watermark), `int_en_err` (any error flag)
@@ -39,9 +43,11 @@ A fully synthesizable Universal Asynchronous Receiver-Transmitter (UART) control
 ```
 uart_apb (APB4) / uart_axi (AXI4-Lite)
 └── uart_top
-    ├── uart_baud_gen — Baud rate generation (1x baud_tick + 16x baud_x16_tick)
-    ├── uart_tx       — Transmitter FSM (deterministic 16-tick timing per bit)
-    ├── uart_rx       — Receiver FSM (glitch filter + 16x oversampling + W1C error logic)
+    ├── uart_baud_gen — Baud rate generation (Bresenham accumulator, 1x + 16x ticks)
+    ├── uart_fifo     — First-word-fall-through byte queue (one TX, one RX, 16 deep)
+    ├── uart_tx       — Transmitter FSM (tick-aligned, exactly 16 ticks per bit)
+    ├── uart_rx       — Receiver FSM (glitch filter + 16x oversampling + per-bit W1C)
+    ├── Config Shadows — Format/divisor latched at frame boundaries
     └── Interrupt Logic — Maskable combinatorial IRQ generator
 ```
 
@@ -316,9 +322,27 @@ make lint
 # Run quick checks (fast, rate, protocol, APB, AXI, parity, loopback, break, interrupt, lint)
 make quick-check
 
+# View waveforms (requires GTKWave)
+make waves               # tb_uart.vcd (from make sim-vcd)
+make protocol-waves      # tb_uart_protocol.vcd
+make apb-waves           # tb_uart_apb.vcd
+make axi-waves           # tb_uart_axi.vcd
+make parity-waves        # tb_uart_parity.vcd
+make loopback-parity-waves  # tb_uart_parity_loopback.vcd
+make veri-waves          # tb_uart_verilator.vcd
+
 # Clean build artifacts
 make clean
 ```
+
+---
+
+## Release History
+
+| Release | Summary | Verification at release |
+|:---|:---|:---|
+| [v0.2.0](https://github.com/irsyadinexus/uart_fb/releases/tag/v0.2.0) | Bresenham baud accumulator with tick-aligned TX state entry, so a bit period is exactly `cfg_baud_div` clocks; 16-byte TX/RX FIFOs with watermark IRQ, `FIFO_WMARK`/`FIFO_STATUS` and six new `STATUS` bits; format/divisor shadowed and latched at frame boundaries; false-start rejection at the start-bit centre; per-bit W1C error clearing; register map shared through `uart_pkg`; lint across all four RTL tops | lint 0 warnings (4 tops); 2,592/2,592 full sim; 972/972 rate sweep with baud $\times$ data coverage 36/36; 21/21 protocol timing; APB 63/63; AXI 72/72; parity 12/12; loopback 12/12; break 10/10; interrupt 9/9; Verilator 42/42 configurations (2,016 bytes) |
+| [v0.1.0](https://github.com/irsyadinexus/uart_fb/releases/tag/v0.1.0) | Initial release: 5–8 data bits, parity, 1/1.5/2 stop bits, APB4 and AXI4-Lite wrappers, interrupt controller, sticky error flags with a single global clear | initial verification suite |
 
 ---
 
