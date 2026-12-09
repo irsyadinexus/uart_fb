@@ -49,9 +49,12 @@ module tb_uart();
   logic        break_detect;
   logic        irq;
 
+  logic [4:0]  tx_fifo_count;
+  logic [4:0]  rx_fifo_count;
+
   logic        txd;
   logic        rxd;
-  logic        clr_errors;  // W1C: pulse high to clear sticky error flags
+  logic [3:0]  clr_errors;  // W1C: pulse a bit to clear that sticky error flag
 
   // Interrupt enables (tied low for existing loopback tests)
   logic        int_en_rx  = 1'b0;
@@ -70,13 +73,15 @@ module tb_uart();
     .break_detect,
     .irq,
     .int_en_rx, .int_en_tx, .int_en_err,
-    .clr_errors, .txd, .rxd
+    .clr_errors, .txd, .rxd,
+    .cfg_tx_wmark(5'd0), .cfg_rx_wmark(5'd1),
+    .tx_fifo_count, .rx_fifo_count
   );
 
   // Loopback
   assign rxd = txd;
 
-  assign clr_errors = 1'b0;  // No W1C clearing needed in loopback mode
+  assign clr_errors = 4'b0;  // No W1C clearing needed in loopback mode
 
   // ===========================================================================
   // Functional Coverage Monitor

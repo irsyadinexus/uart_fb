@@ -257,7 +257,14 @@ module uart_tx (
     case (state)
 
       TX_IDLE: begin
-        if (byte_latched)
+        // Enter the start bit only on an oversample tick. Every following
+        // state then begins and ends on the tick grid, so each bit — the
+        // start bit included — spans exactly 16 tick intervals, which the
+        // Bresenham accumulator guarantees is exactly cfg_baud_div clocks.
+        // Entering off-grid would make the first bit short by up to one
+        // interval (the state ends on its 16th tick, i.e. after only 15
+        // complete intervals plus the partial one).
+        if (byte_latched && baud_x16_tick)
           next_state = TX_START;
       end
 

@@ -10,18 +10,25 @@
 //                          [4] framing    [5] parity
 //                          [6] overrun    [7] break
 //                          [8] irq
+//                          [9] tx_fifo_full   [10] tx_fifo_empty
+//                          [11] rx_fifo_full  [12] rx_fifo_empty
+//                          [13] tx_wmark_hit  [14] rx_wmark_hit
 //   0x00C  INT_EN      RW  [0] rx   [1] tx   [2] err
 //   0x010  BAUD_DIV    RW  [15:0] baud divisor
 //   0x014  FORMAT      RW  [2:0] data bits (0=5 ... 3=8)
 //                          [4:3] parity (0=none, 1=even, 2=odd)
 //                          [6:5] stop bits (0=1, 1=1.5, 2=2)
 //   0x018  ERROR_CLR   W1C [0] framing [1] parity [2] overrun [3] break
-//                          A read returns the error flags. A write with any
-//                          set bit clears all UART error flags.
+//                          A read returns the error flags. A write clears the
+//                          flag selected by each 1 bit; a 0 bit has no effect.
 //   0x01C  ID          RO  0x55415254 ("UART")
+//   0x020  FIFO_WMARK  RW  [4:0] tx watermark (IRQ at/below) [12:8] rx (at/above)
+//   0x024  FIFO_STATUS RO  [4:0] tx fill count        [16:12] rx fill count
 //
 // PSTRB is honored for the writable registers. PPROT is accepted and ignored.
 // Unmapped or misaligned accesses complete with PSLVERR asserted.
+// TXDATA writes complete without a wait state (PREADY high in the access
+// phase) until the 16-byte TX FIFO is full.
 //==============================================================================
 
 `timescale 1ns / 1ps
@@ -59,28 +66,15 @@ module uart_apb #(
 );
 
   // ---------------------------------------------------------------------------
-  // Register Addresses (word index = PADDR[11:2])
-  // ---------------------------------------------------------------------------
-  localparam logic [9:0] REG_RXDATA   = 10'h000;
-  localparam logic [9:0] REG_TXDATA   = 10'h001;
-  localparam logic [9:0] REG_STATUS   = 10'h002;
-  localparam logic [9:0] REG_INT_EN   = 10'h003;
-  localparam logic [9:0] REG_BAUD_DIV = 10'h004;
-  localparam logic [9:0] REG_FORMAT   = 10'h005;
-  localparam logic [9:0] REG_ERROR    = 10'h006;
-  localparam logic [9:0] REG_ID       = 10'h007;
-
-  localparam logic [31:0] UART_ID = 32'h5541_5254;  // "UART"
-
-  // ---------------------------------------------------------------------------
   // APB Access Decode
+  // Register word indices and UART_ID come from uart_pkg (imported above).
   // ---------------------------------------------------------------------------
   wire [9:0] word_addr       = PADDR[11:2];
   wire       apb_access      = PSEL && PENABLE;
   wire       apb_write       = apb_access && PWRITE;
   wire       apb_read        = apb_access && !PWRITE;
   wire       addr_aligned    = (PADDR[1:0] == 2'b00);
-  wire       addr_mapped     = addr_aligned && (word_addr <= REG_ID);
+  wire       addr_mapped     = addr_aligned && (word_addr <= REG_FIFO_STATUS);
   wire       access_mapped   = apb_access && addr_mapped;
 
   // ---------------------------------------------------------------------------
@@ -101,7 +95,10 @@ module uart_apb #(
   logic       overrun_error;
   logic       break_detect;
   logic       irq;
-  logic       clr_errors;
+  logic [3:0] clr_errors;
+
+  logic [FIFO_COUNT_W-1:0] tx_fifo_count;
+  logic [FIFO_COUNT_W-1:0] rx_fifo_count;
 
   // ---------------------------------------------------------------------------
   // Configuration Registers
@@ -111,6 +108,18 @@ module uart_apb #(
   logic [1:0]  cfg_parity_reg;
   logic [1:0]  cfg_stop_bits_reg;
   logic [2:0]  int_en_reg;
+  logic [FIFO_COUNT_W-1:0] cfg_tx_wmark_reg;
+  logic [FIFO_COUNT_W-1:0] cfg_rx_wmark_reg;
+
+  // ---------------------------------------------------------------------------
+  // FIFO Status (derived from the core fill counts and watermark settings)
+  // ---------------------------------------------------------------------------
+  wire tx_fifo_full  = (tx_fifo_count == FIFO_COUNT_W'(FIFO_DEPTH));
+  wire tx_fifo_empty = (tx_fifo_count == '0);
+  wire rx_fifo_full  = (rx_fifo_count == FIFO_COUNT_W'(FIFO_DEPTH));
+  wire rx_fifo_empty = (rx_fifo_count == '0);
+  wire tx_wmark_hit  = (tx_fifo_count <= cfg_tx_wmark_reg);
+  wire rx_wmark_hit  = (rx_fifo_count >= cfg_rx_wmark_reg);
 
   // ---------------------------------------------------------------------------
   // TXDATA Access
@@ -135,11 +144,11 @@ module uart_apb #(
   // ---------------------------------------------------------------------------
   // Error Clear
   // ---------------------------------------------------------------------------
-  // A write of any nonzero value to ERROR_CLR pulses the UART clr_errors
-  // input. The UART has one global clear, so all error flags clear together.
-  assign clr_errors = access_mapped && PWRITE &&
-                      (word_addr == REG_ERROR) && PSTRB[0] &&
-                      (|PWDATA[3:0]);
+  // A write to ERROR_CLR drives the UART's per-bit W1C strobe: bit 0 framing,
+  // bit 1 parity, bit 2 overrun, bit 3 break. A 0 bit has no effect.
+  assign clr_errors = (access_mapped && PWRITE &&
+                       (word_addr == REG_ERROR) && PSTRB[0])
+                      ? PWDATA[3:0] : 4'b0;
 
   // ---------------------------------------------------------------------------
   // PSLVERR
@@ -155,9 +164,12 @@ module uart_apb #(
       case (word_addr)
         REG_RXDATA:   PRDATA = rx_valid ? {24'b0, rx_data} : 32'b0;
         REG_TXDATA:   PRDATA = 32'b0;
-        REG_STATUS:   PRDATA = {23'b0, irq, break_detect, overrun_error,
-                                parity_error, framing_error, rx_busy,
-                                rx_valid, tx_busy, tx_ready};
+        REG_STATUS:   PRDATA = {17'b0, rx_wmark_hit, tx_wmark_hit,
+                                rx_fifo_empty, rx_fifo_full,
+                                tx_fifo_empty, tx_fifo_full, irq,
+                                break_detect, overrun_error, parity_error,
+                                framing_error, rx_busy, rx_valid, tx_busy,
+                                tx_ready};
         REG_INT_EN:   PRDATA = {29'b0, int_en_reg};
         REG_BAUD_DIV: PRDATA = {16'b0, cfg_baud_div_reg};
         REG_FORMAT:   PRDATA = {25'b0, cfg_stop_bits_reg, cfg_parity_reg,
@@ -165,6 +177,10 @@ module uart_apb #(
         REG_ERROR:    PRDATA = {28'b0, break_detect, overrun_error,
                                 parity_error, framing_error};
         REG_ID:       PRDATA = UART_ID;
+        REG_FIFO_WMARK:  PRDATA = {19'b0, cfg_rx_wmark_reg, 3'b0,
+                                   cfg_tx_wmark_reg};
+        REG_FIFO_STATUS: PRDATA = {15'b0, rx_fifo_count, 7'b0,
+                                   tx_fifo_count};
         default:      PRDATA = 32'b0;
       endcase
     end
@@ -180,6 +196,8 @@ module uart_apb #(
       cfg_parity_reg    <= 2'd0;     // none
       cfg_stop_bits_reg <= 2'd0;     // 1 stop bit
       int_en_reg        <= 3'd0;     // all interrupts disabled
+      cfg_tx_wmark_reg  <= '0;       // IRQ when TX FIFO empty
+      cfg_rx_wmark_reg  <= 5'd1;     // IRQ when RX FIFO not empty
     end else if (apb_write && addr_mapped && PREADY) begin
       case (word_addr)
         REG_BAUD_DIV: begin
@@ -195,6 +213,15 @@ module uart_apb #(
         end
         REG_INT_EN: begin
           if (PSTRB[0]) int_en_reg <= PWDATA[2:0];
+        end
+        REG_FIFO_WMARK: begin
+          if (PSTRB[0])
+            cfg_tx_wmark_reg <= (PWDATA[4:0] > FIFO_COUNT_W'(FIFO_DEPTH))
+                                ? FIFO_COUNT_W'(FIFO_DEPTH) : PWDATA[4:0];
+          if (PSTRB[1])
+            cfg_rx_wmark_reg <= (PWDATA[12:8] < 5'd1) ? 5'd1
+                                : ((PWDATA[12:8] > FIFO_COUNT_W'(FIFO_DEPTH))
+                                   ? FIFO_COUNT_W'(FIFO_DEPTH) : PWDATA[12:8]);
         end
         default: ;
       endcase
@@ -230,6 +257,10 @@ module uart_apb #(
     .int_en_tx       (int_en_reg[1]),
     .int_en_err      (int_en_reg[2]),
     .clr_errors      (clr_errors),
+    .cfg_tx_wmark    (cfg_tx_wmark_reg),
+    .cfg_rx_wmark    (cfg_rx_wmark_reg),
+    .tx_fifo_count   (tx_fifo_count),
+    .rx_fifo_count   (rx_fifo_count),
     .txd             (txd),
     .rxd             (rxd)
   );

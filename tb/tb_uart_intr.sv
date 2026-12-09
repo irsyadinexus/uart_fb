@@ -34,7 +34,9 @@ module tb_uart_intr();
   logic irq;
   logic int_en_rx, int_en_tx, int_en_err;
   logic txd, rxd;
-  logic clr_errors;
+  logic [3:0] clr_errors;
+  logic [4:0] cfg_tx_wmark = 5'd0, cfg_rx_wmark = 5'd1;
+  logic [4:0] tx_fifo_count, rx_fifo_count;
 
   // Error injection (invert rxd when inject_err asserted)
   logic inject_err;
@@ -77,7 +79,7 @@ module tb_uart_intr();
     rst_n = 1'b0;
     tx_data = 8'h00; tx_valid = 1'b0; rx_ready = 1'b0;
     int_en_rx = 1'b0; int_en_tx = 1'b0; int_en_err = 1'b0;
-    inject_err = 1'b0; clr_errors = 1'b0;
+    inject_err = 1'b0; clr_errors = 4'b0;
     cfg_baud_div = CLK_FREQ / 115200;
     cfg_data_bits = 3'd3; cfg_parity = PARITY_EVEN; cfg_stop_bits = STOP_1;
     wait_clks(10); rst_n = 1'b1; wait_clks(20);
@@ -89,7 +91,7 @@ module tb_uart_intr();
   task send_byte(input logic [7:0] val);
     int timeout;
     timeout = 100000;
-    while (!tx_ready && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
+    while ((!tx_ready || tx_busy || rx_busy) && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
     if (timeout > 0) begin
       tx_data = val; tx_valid = 1'b1;
       @(posedge clk);
@@ -109,10 +111,10 @@ module tb_uart_intr();
     int timeout;
     reg txd_prev;
     timeout = 100000;
-    while (!tx_ready && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
+    while ((!tx_ready || tx_busy || rx_busy) && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
     if (timeout > 0) begin
       cfg_parity = parity_mode;
-      wait_clks(3);
+      wait_clks(5);
       tx_data = val; tx_valid = 1'b1;
       @(posedge clk);
       tx_valid = 1'b0;
@@ -145,9 +147,9 @@ module tb_uart_intr();
   endtask
 
   task clear_errs();
-    clr_errors = 1'b1;
+    clr_errors = 4'b1111;
     @(posedge clk);
-    clr_errors = 1'b0;
+    clr_errors = 4'b0;
   endtask
 
   // ===========================================================================
@@ -252,9 +254,9 @@ module tb_uart_intr();
       int timeout;
       reg txd_prev;
       timeout = 100000;
-      while (!tx_ready && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
+      while ((!tx_ready || tx_busy || rx_busy) && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
       cfg_parity = PARITY_EVEN;
-      wait_clks(3);
+      wait_clks(5);
       tx_data = 8'h55; tx_valid = 1'b1;
       @(posedge clk);
       tx_valid = 1'b0;
@@ -266,9 +268,12 @@ module tb_uart_intr();
         else timeout = timeout - 1;
         txd_prev = txd;
       end
-      // Wait past start(1)+8data(8)+parity(1) = 10 bit periods. Use generous margin.
-      repeat (15 * 434) @(posedge clk);
-      // Force RXD low during stop bit → framing error
+      // Wait exactly past start(1)+8data(8)+parity(1) = 10 bit periods. The
+      // receiver samples the stop bit at about 10.5 bit periods, so a 2-bit
+      // inversion window starting at the stop-bit boundary hits it while
+      // leaving the parity sample untouched.
+      repeat (10 * 434) @(posedge clk);
+      // Invert RXD during the stop bit -> framing error
       inject_err = 1'b1;
       repeat (868) @(posedge clk);  // ~2 bit periods of forced low
       inject_err = 1'b0;
@@ -367,39 +372,33 @@ module tb_uart_intr();
     // ======================================================================
     // TEST 9: int_en_err → IRQ on overrun error
     // ======================================================================
-    // Overrun: send a second byte without reading the first (rx_valid still
-    // high, rx_ready=0). The RX_DONE state sees rx_valid=1 && !rx_ready and
-    // sets overrun_error=1 (sticky).
+    // Overrun: the 16-byte RX FIFO absorbs unacknowledged bytes, so an
+    // overrun requires the FIFO to be full. rx_ready_core stays low while the
+    // FIFO is full, which holds rx_valid; the next completed frame then sets
+    // overrun_error (sticky) through the receiver's RX_DONE check.
     // ======================================================================
     $display("TEST 9: int_en_err → IRQ on overrun error");
     int_en_rx = 1'b0; int_en_tx = 1'b0; int_en_err = 1'b1;
     clear_errs();
     wait_clks(5);
 
-    // Send byte 1 via standard send_byte → rx_valid=1 after reception
-    send_byte(8'h55);
-    wait_clks(10);
-    $display("  Byte1 rx_valid=%b (NOT acknowledging)", rx_valid);
-
-    // Send byte 2 WITHOUT waiting for rx_valid (it's already high from byte1).
-    // Instead, wait a fixed time for the frame to complete, then check
-    // overrun_error.
+    // Push 18 loopback frames without ever asserting rx_ready. The 16-byte
+    // FIFO absorbs 16 of them; the 17th is held unaccepted and keeps rx_valid
+    // high, so the 18th completes in that state and raises overrun_error.
     begin
-      int timeout;
-      timeout = 100000;
-      while (!tx_ready && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
-      if (timeout > 0) begin
-        // Latch byte 2 — TX will transmit it while rx_valid stays high
-        tx_data = 8'hAA; tx_valid = 1'b1;
+      int timeout, k;
+      for (k = 0; k < 18; k = k + 1) begin
+        timeout = 100000;
+        while (!tx_ready && timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
+        tx_data = 8'h55; tx_valid = 1'b1;
         @(posedge clk);
         tx_valid = 1'b0;
-        // Wait for byte 2 to be fully transmitted and received
-        // 8N1 frame: start + 8 data + stop = 10 bit periods at ~434 cycles/bit
-        // Use 50000 (~1ms) generous margin over the 4340-cycle frame time
-        timeout = 50000;
-        while (timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
       end
+      // 18 frames x 10 bit periods of wire time, plus margin.
+      timeout = 20 * 11 * 434;
+      while (timeout > 0) begin @(posedge clk); timeout = timeout - 1; end
     end
+    $display("  FIFO filled without acknowledge: rx_valid=%b", rx_valid);
     #1;
     $display("  DBG: rxv=%b oe=%b irq=%b", rx_valid, overrun_error, irq);
     if (overrun_error && irq) begin

@@ -6,11 +6,12 @@
 //   - baud_tick:     One-cycle pulse at the configured baud rate
 //   - baud_x16_tick: One-cycle pulse at 16x the baud rate (for RX oversampling)
 //
-// The divisor is calculated as:
-//   baud_div_16 = CLK_FREQ / (BAUD_RATE * 16)
-//   baud_div_1  = CLK_FREQ / BAUD_RATE
+// cfg_baud_div should be set to CLK_FREQ / BAUD_RATE by the user. One bit
+// period is then exactly `max(cfg_baud_div, OVERSAMPLE_RATIO)` clocks.
 //
-// cfg_baud_div should be set to CLK_FREQ / BAUD_RATE by the user.
+// The x16 tick is produced by a Bresenham phase accumulator (see below), so
+// the realised bit rate has no systematic rounding offset — only the
+// integer-divisor quantisation of cfg_baud_div itself remains.
 //==============================================================================
 
 `timescale 1ns / 1ps
@@ -39,50 +40,49 @@ module uart_baud_gen (
 );
 
   // ---------------------------------------------------------------------------
-  // 16x Oversample Clock Divider
+  // 16x Oversample Phase Accumulator (Bresenham)
   // ---------------------------------------------------------------------------
-  // Divides the system clock by (cfg_baud_div / 16) to produce a tick at
-  // 16x the baud rate. The x16 tick is used as the time base for the RX
-  // oversampling state machine.
+  // Instead of dividing the clock by ceil(cfg_baud_div / 16) — which rounds
+  // every tick period up and therefore rounds the baud rate down — a phase
+  // accumulator tracks the fractional position:
   //
-  // baud_div_16 = cfg_baud_div / OVERSAMPLE_RATIO
-  // We use separate counters for the x16 and x1 dividers.
+  //   step    = OVERSAMPLE_RATIO                     (16)
+  //   modulus = max(cfg_baud_div, OVERSAMPLE_RATIO)
   //
-  // The x16 counter cycles every baud_div_16 clock cycles, producing a tick
-  // each time it wraps.
+  // Each clock adds `step` to the accumulator. When the accumulator reaches
+  // `modulus`, the remainder is kept and one x16 tick is emitted. Because the
+  // remainder is preserved, any sixteen consecutive tick intervals span
+  // exactly `modulus` clocks (not merely on average), so a bit period built
+  // from 16 intervals is exactly the programmed divisor, with no systematic
+  // error. Individual tick intervals alternate between floor(modulus/16) and
+  // ceil(modulus/16) clocks, i.e. at most one clock of jitter.
   // ---------------------------------------------------------------------------
 
-  // Compute the x16 divider value: ceil(cfg_baud_div / 16)
-  // Using integer arithmetic: (cfg_baud_div + 15) / 16
-  logic [11:0] baud_div_16;
-  logic [11:0] x16_cnt;
-  // verilator lint_off UNUSEDSIGNAL
-  logic        x16_cnt_zero;
-  // verilator lint_on UNUSEDSIGNAL
+  // Sized casts keep the arithmetic width explicit and avoid width-expansion
+  // warnings. 16 is OVERSAMPLE_RATIO.
+  localparam logic [16:0] ACC_STEP = 17'(OVERSAMPLE_RATIO);
+  localparam logic [16:0] MIN_DIV  = 17'(OVERSAMPLE_RATIO);
 
-  // Calculate baud_div_16 = ceil(baud_div / 16)
-  // This runs every cycle, but only changes when cfg_baud_div changes.
-  // Since cfg_baud_div is semi-static (changes between transactions), this
-  // combinational path is acceptable.
-  always_comb begin
-    baud_div_16 = 12'((32'(cfg_baud_div[15:0]) + OVERSAMPLE_RATIO - 1) / OVERSAMPLE_RATIO);
-    // Clamp to minimum value of 1
-    if (baud_div_16 == 12'd0)
-      baud_div_16 = 12'd1;
-  end
+  // A divisor below OVERSAMPLE_RATIO would request more than one x16 tick per
+  // clock, which is impossible; clamp it. 16 = OVERSAMPLE_RATIO.
+  wire [16:0] div_eff = ({1'b0, cfg_baud_div} < MIN_DIV)
+                        ? MIN_DIV : {1'b0, cfg_baud_div};
+
+  logic [16:0] baud_acc;
+  wire  [16:0] acc_next = baud_acc + ACC_STEP;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      x16_cnt      <= '0;
+      baud_acc      <= '0;
       baud_x16_tick <= 1'b0;
     end else begin
       baud_x16_tick <= 1'b0;  // Default: no tick
 
-      if (x16_cnt >= baud_div_16 - 1) begin
-        x16_cnt      <= '0;
-        baud_x16_tick <= 1'b1;  // Tick every baud_div_16 clock cycles
+      if (acc_next >= div_eff) begin
+        baud_acc      <= acc_next - div_eff;  // Keep the phase remainder
+        baud_x16_tick <= 1'b1;
       end else begin
-        x16_cnt <= x16_cnt + 1;
+        baud_acc <= acc_next;
       end
     end
   end

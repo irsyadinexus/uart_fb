@@ -11,15 +11,20 @@
 //                          [4] framing    [5] parity
 //                          [6] overrun    [7] break
 //                          [8] irq
+//                          [9] tx_fifo_full   [10] tx_fifo_empty
+//                          [11] rx_fifo_full  [12] rx_fifo_empty
+//                          [13] tx_wmark_hit  [14] rx_wmark_hit
 //   0x00C  INT_EN      RW  [0] rx   [1] tx   [2] err
 //   0x010  BAUD_DIV    RW  [15:0] baud divisor
 //   0x014  FORMAT      RW  [2:0] data bits (0=5 ... 3=8)
 //                          [4:3] parity (0=none, 1=even, 2=odd)
 //                          [6:5] stop bits (0=1, 1=1.5, 2=2)
 //   0x018  ERROR_CLR   W1C [3:0] framing/parity/overrun/break
-//                          A read returns the error flags. A write with any
-//                          error bit set clears all UART error flags.
+//                          A write clears the flag selected by each 1 bit; a
+//                          0 bit has no effect. A read returns the error flags.
 //   0x01C  ID          RO  0x55415254 ("UART")
+//   0x020  FIFO_WMARK  RW  [4:0] tx watermark (IRQ at/below) [12:8] rx (at/above)
+//   0x024  FIFO_STATUS RO  [4:0] tx fill count        [16:12] rx fill count
 //
 // AXI4-Lite behavior:
 //   - One outstanding write and one outstanding read.
@@ -97,19 +102,8 @@ module uart_axi #(
   input  logic        rxd
 );
 
-  localparam logic [1:0] RESP_OKAY   = 2'b00;
-  localparam logic [1:0] RESP_SLVERR = 2'b10;
-
-  localparam logic [9:0] REG_RXDATA   = 10'h000;
-  localparam logic [9:0] REG_TXDATA   = 10'h001;
-  localparam logic [9:0] REG_STATUS   = 10'h002;
-  localparam logic [9:0] REG_INT_EN   = 10'h003;
-  localparam logic [9:0] REG_BAUD_DIV = 10'h004;
-  localparam logic [9:0] REG_FORMAT   = 10'h005;
-  localparam logic [9:0] REG_ERROR    = 10'h006;
-  localparam logic [9:0] REG_ID       = 10'h007;
-
-  localparam logic [31:0] UART_ID = 32'h5541_5254;  // "UART"
+  // Register word indices, UART_ID, and RESP_* come from uart_pkg (imported
+  // above); the map is defined in exactly one place.
 
   // ---------------------------------------------------------------------------
   // UART Signals
@@ -129,7 +123,10 @@ module uart_axi #(
   logic       overrun_error;
   logic       break_detect;
   logic       irq;
-  logic       clr_errors;
+  logic [3:0] clr_errors;
+
+  logic [FIFO_COUNT_W-1:0] tx_fifo_count;
+  logic [FIFO_COUNT_W-1:0] rx_fifo_count;
 
   // ---------------------------------------------------------------------------
   // Configuration Registers
@@ -139,6 +136,18 @@ module uart_axi #(
   logic [1:0]  cfg_parity_reg;
   logic [1:0]  cfg_stop_bits_reg;
   logic [2:0]  int_en_reg;
+  logic [FIFO_COUNT_W-1:0] cfg_tx_wmark_reg;
+  logic [FIFO_COUNT_W-1:0] cfg_rx_wmark_reg;
+
+  // ---------------------------------------------------------------------------
+  // FIFO Status (derived from the core fill counts and watermark settings)
+  // ---------------------------------------------------------------------------
+  wire tx_fifo_full  = (tx_fifo_count == FIFO_COUNT_W'(FIFO_DEPTH));
+  wire tx_fifo_empty = (tx_fifo_count == '0);
+  wire rx_fifo_full  = (rx_fifo_count == FIFO_COUNT_W'(FIFO_DEPTH));
+  wire rx_fifo_empty = (rx_fifo_count == '0);
+  wire tx_wmark_hit  = (tx_fifo_count <= cfg_tx_wmark_reg);
+  wire rx_wmark_hit  = (rx_fifo_count >= cfg_rx_wmark_reg);
 
   // ---------------------------------------------------------------------------
   // AXI Write State
@@ -176,9 +185,11 @@ module uart_axi #(
   // Read/Write Address Decode
   // ---------------------------------------------------------------------------
   wire [9:0] wr_word     = awaddr_reg[11:2];
-  wire       wr_addr_ok  = (awaddr_reg[1:0] == 2'b00) && (wr_word <= REG_ID);
+  wire       wr_addr_ok  = (awaddr_reg[1:0] == 2'b00) &&
+                           (wr_word <= REG_FIFO_STATUS);
   wire [9:0] rd_word     = ARADDR[11:2];
-  wire       rd_addr_ok  = (ARADDR[1:0] == 2'b00) && (rd_word <= REG_ID);
+  wire       rd_addr_ok  = (ARADDR[1:0] == 2'b00) &&
+                           (rd_word <= REG_FIFO_STATUS);
 
   // ---------------------------------------------------------------------------
   // Write Channel Handshakes
@@ -204,9 +215,9 @@ module uart_axi #(
   // ---------------------------------------------------------------------------
   // Error Clear
   // ---------------------------------------------------------------------------
-  assign clr_errors = (wr_state == WR_EXEC) && wr_addr_ok &&
-                      (wr_word == REG_ERROR) && wstrb_reg[0] &&
-                      (|wdata_reg[3:0]);
+  assign clr_errors = ((wr_state == WR_EXEC) && wr_addr_ok &&
+                       (wr_word == REG_ERROR) && wstrb_reg[0])
+                      ? wdata_reg[3:0] : 4'b0;
 
   // ---------------------------------------------------------------------------
   // Read Data and Response Decode
@@ -219,9 +230,12 @@ module uart_axi #(
       case (word)
         REG_RXDATA:   read_data = rx_valid ? {24'b0, rx_data} : 32'b0;
         REG_TXDATA:   read_data = 32'b0;
-        REG_STATUS:   read_data = {23'b0, irq, break_detect, overrun_error,
-                                   parity_error, framing_error, rx_busy,
-                                   rx_valid, tx_busy, tx_ready};
+        REG_STATUS:   read_data = {17'b0, rx_wmark_hit, tx_wmark_hit,
+                                   rx_fifo_empty, rx_fifo_full,
+                                   tx_fifo_empty, tx_fifo_full, irq,
+                                   break_detect, overrun_error, parity_error,
+                                   framing_error, rx_busy, rx_valid, tx_busy,
+                                   tx_ready};
         REG_INT_EN:   read_data = {29'b0, int_en_reg};
         REG_BAUD_DIV: read_data = {16'b0, cfg_baud_div_reg};
         REG_FORMAT:   read_data = {25'b0, cfg_stop_bits_reg, cfg_parity_reg,
@@ -229,13 +243,17 @@ module uart_axi #(
         REG_ERROR:    read_data = {28'b0, break_detect, overrun_error,
                                    parity_error, framing_error};
         REG_ID:       read_data = UART_ID;
+        REG_FIFO_WMARK:  read_data = {19'b0, cfg_rx_wmark_reg, 3'b0,
+                                      cfg_tx_wmark_reg};
+        REG_FIFO_STATUS: read_data = {15'b0, rx_fifo_count, 7'b0,
+                                      tx_fifo_count};
         default:      read_data = 32'b0;
       endcase
     end
   endfunction
 
   function logic [1:0] read_resp(input logic [11:0] addr);
-    if ((addr[1:0] != 2'b00) || (addr[11:2] > REG_ID))
+    if ((addr[1:0] != 2'b00) || (addr[11:2] > REG_FIFO_STATUS))
       read_resp = RESP_SLVERR;
     else
       read_resp = RESP_OKAY;
@@ -337,6 +355,8 @@ module uart_axi #(
       cfg_parity_reg    <= 2'd0;     // none
       cfg_stop_bits_reg <= 2'd0;     // 1 stop bit
       int_en_reg        <= 3'd0;     // all interrupts disabled
+      cfg_tx_wmark_reg  <= '0;       // IRQ when TX FIFO empty
+      cfg_rx_wmark_reg  <= 5'd1;     // IRQ when RX FIFO not empty
     end else if ((wr_state == WR_EXEC) && !tx_wait && wr_addr_ok) begin
       case (wr_word)
         REG_BAUD_DIV: begin
@@ -352,6 +372,15 @@ module uart_axi #(
         end
         REG_INT_EN: begin
           if (wstrb_reg[0]) int_en_reg <= wdata_reg[2:0];
+        end
+        REG_FIFO_WMARK: begin
+          if (wstrb_reg[0])
+            cfg_tx_wmark_reg <= (wdata_reg[4:0] > FIFO_COUNT_W'(FIFO_DEPTH))
+                                ? FIFO_COUNT_W'(FIFO_DEPTH) : wdata_reg[4:0];
+          if (wstrb_reg[1])
+            cfg_rx_wmark_reg <= (wdata_reg[12:8] < 5'd1) ? 5'd1
+                                : ((wdata_reg[12:8] > FIFO_COUNT_W'(FIFO_DEPTH))
+                                   ? FIFO_COUNT_W'(FIFO_DEPTH) : wdata_reg[12:8]);
         end
         default: ;
       endcase
@@ -387,6 +416,10 @@ module uart_axi #(
     .int_en_tx       (int_en_reg[1]),
     .int_en_err      (int_en_reg[2]),
     .clr_errors      (clr_errors),
+    .cfg_tx_wmark    (cfg_tx_wmark_reg),
+    .cfg_rx_wmark    (cfg_rx_wmark_reg),
+    .tx_fifo_count   (tx_fifo_count),
+    .rx_fifo_count   (rx_fifo_count),
     .txd             (txd),
     .rxd             (rxd)
   );

@@ -57,8 +57,8 @@ module uart_top_verilator #(
   input  logic        int_en_tx,
   input  logic        int_en_err,
 
-  // Error Clear (W1C)
-  input  logic        clr_errors,
+  // Error Clear (W1C, one bit per sticky flag)
+  input  logic [3:0]  clr_errors,
 
   // UART Serial Interface
   output logic        txd,
@@ -83,6 +83,14 @@ module uart_top_verilator #(
       assign rxd_loop = rxd;
     end
   endgenerate
+
+  // ---------------------------------------------------------------------------
+  // FIFO status (not exposed by this wrapper's port list)
+  // ---------------------------------------------------------------------------
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [FIFO_COUNT_W-1:0] tx_fifo_count;
+  logic [FIFO_COUNT_W-1:0] rx_fifo_count;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   // ---------------------------------------------------------------------------
   // Instantiate the standard UART top module
@@ -113,6 +121,10 @@ module uart_top_verilator #(
     .int_en_tx       (int_en_tx),
     .int_en_err      (int_en_err),
     .clr_errors      (clr_errors),
+    .cfg_tx_wmark    (5'd0),
+    .cfg_rx_wmark    (5'd1),
+    .tx_fifo_count   (tx_fifo_count),
+    .rx_fifo_count   (rx_fifo_count),
     .txd             (txd),
     .rxd             (rxd_loop)
   );

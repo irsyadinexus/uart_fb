@@ -84,4 +84,39 @@ package uart_pkg;
   // Number of bits to delay for metastability synchronizer
   parameter int SYNC_STAGES = 2;
 
+  // ---------------------------------------------------------------------------
+  // FIFO Sizing
+  // ---------------------------------------------------------------------------
+
+  // Depth of the TX and RX byte queues.
+  parameter int FIFO_DEPTH   = 16;
+  // Width needed to hold a count in [0, FIFO_DEPTH] (5 bits for depth 16).
+  parameter int FIFO_COUNT_W = $clog2(FIFO_DEPTH + 1);
+
+  // ---------------------------------------------------------------------------
+  // Register Map (word indices = address[11:2])
+  // ---------------------------------------------------------------------------
+  // These constants are consumed by the bus wrappers only, so a core-only top
+  // legitimately leaves them unused.
+  /* verilator lint_off UNUSEDPARAM */
+  // Shared by the APB and AXI wrappers so the map is defined in one place.
+  localparam logic [9:0] REG_RXDATA      = 10'h000;
+  localparam logic [9:0] REG_TXDATA      = 10'h001;
+  localparam logic [9:0] REG_STATUS      = 10'h002;
+  localparam logic [9:0] REG_INT_EN      = 10'h003;
+  localparam logic [9:0] REG_BAUD_DIV    = 10'h004;
+  localparam logic [9:0] REG_FORMAT      = 10'h005;
+  localparam logic [9:0] REG_ERROR       = 10'h006;
+  localparam logic [9:0] REG_ID          = 10'h007;
+  localparam logic [9:0] REG_FIFO_WMARK  = 10'h008;
+  localparam logic [9:0] REG_FIFO_STATUS = 10'h009;
+
+  // Identification register value ("UART")
+  localparam logic [31:0] UART_ID = 32'h5541_5254;
+
+  // Bus response encodings (APB PSLVERR / AXI RRESP,BRESP share these)
+  localparam logic [1:0] RESP_OKAY   = 2'b00;
+  localparam logic [1:0] RESP_SLVERR = 2'b10;
+  /* verilator lint_on UNUSEDPARAM */
+
 endpackage : uart_pkg

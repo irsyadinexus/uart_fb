@@ -18,14 +18,13 @@ module tb_uart_parity();
   logic rx_valid, rx_ready, rx_busy;
   logic framing_error, parity_error, overrun_error, break_detect, rxd;
   logic baud_x16_tick;
-  logic [11:0] x16_cnt;
-  logic clr_errors;
+  logic [3:0] clr_errors;
 
   // Clear sticky error flags (W1C: pulse high for one cycle)
   task clear_errors();
-    clr_errors = 1'b1;
+    clr_errors = 4'b1111;
     @(posedge clk);
-    clr_errors = 1'b0;
+    clr_errors = 4'b0;
   endtask
 
   // Wait until rx_valid is asserted (rx_ready low holds it until we read)
@@ -42,13 +41,24 @@ module tb_uart_parity();
     rx_ready = 1'b0;
   endtask
 
-  // x16 tick gen (28 cycles per tick, matching 115200 baud at 50MHz)
+  // x16 tick generator: Bresenham phase accumulator with BIT_PERIOD as the
+  // modulus. Sixteen ticks span exactly BIT_PERIOD clocks on average, which
+  // is what the DUT's own accumulator produces for cfg_baud_div = 434.
+  logic [16:0] acc;
+  wire  [16:0] acc_next = acc + 17'(OVERSAMPLE_RATIO);
+
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin x16_cnt <= '0; baud_x16_tick <= 1'b0; end
-    else begin
+    if (!rst_n) begin
+      acc           <= '0;
       baud_x16_tick <= 1'b0;
-      if (x16_cnt >= 27) begin x16_cnt <= '0; baud_x16_tick <= 1'b1; end
-      else x16_cnt <= x16_cnt + 1;
+    end else begin
+      baud_x16_tick <= 1'b0;
+      if (acc_next >= 17'(BIT_PERIOD)) begin
+        acc           <= acc_next - 17'(BIT_PERIOD);
+        baud_x16_tick <= 1'b1;
+      end else begin
+        acc <= acc_next;
+      end
     end
   end
 
@@ -99,7 +109,7 @@ module tb_uart_parity();
     tp = 0; tf = 0;
     $display("=== UART Parity Error Detection Test ===\n");
 
-    rst_n = 1'b0; rxd = 1'b1; rx_ready = 1'b0; clr_errors = 1'b0;
+    rst_n = 1'b0; rxd = 1'b1; rx_ready = 1'b0; clr_errors = 4'b0;
     cfg_data_bits = 3'd3; cfg_parity = PARITY_EVEN; cfg_stop_bits = STOP_1;
     wait_clks(5); rst_n = 1'b1; wait_clks(10);
 

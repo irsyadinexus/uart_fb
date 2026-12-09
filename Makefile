@@ -26,12 +26,13 @@ VERI_OBJ    := obj_dir
 # RTL files in COMPILATION ORDER (package FIRST, then dependents)
 PKG_FILE    := $(RTL_DIR)/uart_pkg.sv
 BAUD_FILE   := $(RTL_DIR)/uart_baud_gen.sv
+FIFO_FILE   := $(RTL_DIR)/uart_fifo.sv
 TX_FILE     := $(RTL_DIR)/uart_tx.sv
 RX_FILE     := $(RTL_DIR)/uart_rx.sv
 TOP_FILE    := $(RTL_DIR)/uart_top.sv
 APB_FILE    := $(RTL_DIR)/uart_apb.sv
 AXI_FILE    := $(RTL_DIR)/uart_axi.sv
-RTL_ORDERED := $(PKG_FILE) $(BAUD_FILE) $(TX_FILE) $(RX_FILE) $(TOP_FILE) $(APB_FILE) $(AXI_FILE)
+RTL_ORDERED := $(PKG_FILE) $(BAUD_FILE) $(FIFO_FILE) $(TX_FILE) $(RX_FILE) $(TOP_FILE) $(APB_FILE) $(AXI_FILE)
 
 # All RTL files for Verilator (includes Verilator wrapper)
 VERI_RTL    := $(RTL_ORDERED) $(RTL_DIR)/uart_top_verilator.sv
@@ -58,7 +59,7 @@ RESET   := \033[0m
 # Targets
 #===============================================================================
 
-.PHONY: all sim sim-vcd fast-sim rate-sim apb-sim axi-sim intr-sim veri-sim waves clean lint help
+.PHONY: all sim sim-vcd fast-sim rate-sim protocol-sim apb-sim axi-sim intr-sim veri-sim waves protocol-waves clean lint help
 
 # Create build directory
 $(BUILD_DIR):
@@ -69,6 +70,11 @@ $(BUILD_DIR)/tb_uart.vvp: $(BUILD_DIR) $(RTL_ORDERED) $(TB_DIR)/tb_uart.sv $(TB_
 	@echo "$(CYAN)Compiling tb_uart...$(RESET)"
 	$(VLOG) $(VLOG_FLAGS) -o $@ $(RTL_ORDERED) $(TB_DIR)/uart_fcov.sv $(TB_DIR)/tb_uart.sv
 	@echo "$(GREEN)Compilation successful: $@$(RESET)"
+
+# tb_uart_rates needs the functional coverage monitor compiled in.
+$(BUILD_DIR)/tb_uart_rates.vvp: $(BUILD_DIR) $(RTL_ORDERED) $(TB_DIR)/tb_uart_rates.sv $(TB_DIR)/uart_fcov.sv
+	@echo "$(CYAN)Compiling tb_uart_rates with coverage...$(RESET)"
+	$(VLOG) $(VLOG_FLAGS) -o $@ $(RTL_ORDERED) $(TB_DIR)/uart_fcov.sv $(TB_DIR)/tb_uart_rates.sv
 
 $(BUILD_DIR)/%.vvp: $(BUILD_DIR) $(RTL_ORDERED) $(TB_DIR)/%.sv
 	@echo "$(CYAN)Compiling $*...$(RESET)"
@@ -138,6 +144,14 @@ rate-sim: $(BUILD_DIR)/tb_uart_rates.vvp
 	@echo "$(GREEN)Rate regression complete.$(RESET)"
 
 #===============================================================================
+# Protocol / absolute-timing test (measured TX bit periods, false starts)
+#===============================================================================
+protocol-sim: $(BUILD_DIR)/tb_uart_protocol.vvp
+	@echo "$(CYAN)Running UART protocol / absolute-timing test...$(RESET)"
+	$(VVP) $<
+	@echo "$(GREEN)Protocol test complete.$(RESET)"
+
+#===============================================================================
 # APB4 wrapper test
 #===============================================================================
 apb-sim: $(BUILD_DIR)/tb_uart_apb.vvp
@@ -181,7 +195,7 @@ veri-clean:
 #===============================================================================
 # Run all testbenches (except tb_uart full sim which is slow)
 #===============================================================================
-quick-check: fast-sim rate-sim apb-sim axi-sim parity-sim loopback-parity-sim break-sim intr-sim lint
+quick-check: fast-sim rate-sim protocol-sim apb-sim axi-sim parity-sim loopback-parity-sim break-sim intr-sim lint
 	@echo "$(GREEN)All quick checks passed!$(RESET)"
 
 #===============================================================================
@@ -236,6 +250,15 @@ axi-waves: tb_uart_axi.vcd
 		echo "  brew install gtkwave"; \
 	fi
 
+protocol-waves: tb_uart_protocol.vcd
+	@if command -v $(WAVE_VIEWER) > /dev/null 2>&1; then \
+		$(WAVE_VIEWER) $<; \
+	else \
+		echo "$(YELLOW)GTKWave not found. Install it with:$(RESET)"; \
+		echo "  sudo apt-get install gtkwave"; \
+		echo "  brew install gtkwave"; \
+	fi
+
 #===============================================================================
 # View Verilator waveforms
 #===============================================================================
@@ -252,9 +275,9 @@ veri-waves: tb_uart_verilator.vcd
 lint:
 	@if command -v verilator > /dev/null 2>&1; then \
 		echo "$(CYAN)Running Verilator lint...$(RESET)"; \
-		for top in uart_top uart_apb uart_axi; do \
+		for top in uart_top uart_apb uart_axi uart_top_verilator; do \
 			echo "  lint $$top"; \
-			verilator --lint-only -Wall -I$(RTL_DIR) --top-module $$top $(RTL_ORDERED) || exit 1; \
+			verilator --lint-only -Wall -I$(RTL_DIR) --top-module $$top $(VERI_RTL) || exit 1; \
 		done; \
 	else \
 		echo "$(YELLOW)Verilator not found. Install it for lint support.$(RESET)"; \
@@ -296,6 +319,7 @@ help:
 	@echo "  loopback-parity-sim  Run loopback parity error test (full path)"
 	@echo "  break-sim         Run break detection test"
 	@echo "  rate-sim          Run all nine baud-rate divisors through loopback"
+	@echo "  protocol-sim      Run absolute TX timing / false-start protocol checks"
 	@echo "  apb-sim           Run the APB4 wrapper test"
 	@echo "  axi-sim           Run the AXI4-Lite wrapper test"
 	@echo "  quick-check       Run fast tests + lint (non-blocking check)"
@@ -306,6 +330,7 @@ help:
 	@echo "  loopback-parity-waves  View loopback parity test waveform"
 	@echo "  apb-waves         View APB4 wrapper test waveform"
 	@echo "  axi-waves         View AXI4-Lite wrapper test waveform"
+	@echo "  protocol-waves    View protocol / absolute-timing waveform"
 	@echo "  veri-waves        View Verilator waveforms (requires GTKWave)"
 	@echo "  lint              Run lint check (requires Verilator)"
 	@echo "  clean             Remove build artifacts"

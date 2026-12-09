@@ -42,6 +42,8 @@ module tb_uart_apb();
   localparam logic [11:0] FORMAT   = 12'h014;
   localparam logic [11:0] ERROR    = 12'h018;
   localparam logic [11:0] ID       = 12'h01C;
+  localparam logic [11:0] FIFO_WMARK  = 12'h020;
+  localparam logic [11:0] FIFO_STATUS = 12'h024;
 
   uart_apb #(
     .CLK_FREQ (CLK_FREQ)
@@ -160,23 +162,42 @@ module tb_uart_apb();
   endtask
 
   // Drive a valid 8E1 frame on rxd with a caller-supplied parity bit.
-  // The bit period matches cfg_baud_div = 434 (16 * 28 clocks).
+  // The bit period matches cfg_baud_div = 434 (one bit = 434 clocks).
   task send_rx_frame(input logic [7:0] data, input logic parity_bit);
     integer i;
     drive_rx  = 1'b1;
     rxd_drive = 1'b0;
-    repeat (448) @(posedge PCLK);
+    repeat (434) @(posedge PCLK);
 
     for (i = 0; i < 8; i = i + 1) begin
       rxd_drive = data[i];
-      repeat (448) @(posedge PCLK);
+      repeat (434) @(posedge PCLK);
     end
 
     rxd_drive = parity_bit;
-    repeat (448) @(posedge PCLK);
+    repeat (434) @(posedge PCLK);
     rxd_drive = 1'b1;
-    repeat (448) @(posedge PCLK);
+    repeat (434) @(posedge PCLK);
 
+    drive_rx  = 1'b0;
+    rxd_drive = 1'b1;
+  endtask
+
+  // Same frame as send_rx_frame, but the stop bit is held low for one bit
+  // period so the receiver reports a framing error.
+  task send_rx_bad_stop(input logic [7:0] data, input logic parity_bit);
+    integer i;
+    drive_rx  = 1'b1;
+    rxd_drive = 1'b0;
+    repeat (434) @(posedge PCLK);
+    for (i = 0; i < 8; i = i + 1) begin
+      rxd_drive = data[i];
+      repeat (434) @(posedge PCLK);
+    end
+    rxd_drive = parity_bit;
+    repeat (434) @(posedge PCLK);
+    rxd_drive = 1'b0;
+    repeat (434) @(posedge PCLK);
     drive_rx  = 1'b0;
     rxd_drive = 1'b1;
   endtask
@@ -273,7 +294,8 @@ module tb_uart_apb();
     apb_read(RXDATA);
     check(rd[7:0] == 8'h1F);
 
-    // --- Back-to-back TX writes: the second write must wait for tx_ready ---
+    // --- Back-to-back TX writes: the FIFO absorbs the second byte, so the
+    //     second access completes without a wait state ---
     apb_write(FORMAT, 32'h0000_000B, 4'b1111);
     check(!err);
     t0 = $realtime;
@@ -283,7 +305,7 @@ module tb_uart_apb();
     apb_write(TXDATA, 32'h0000_00FF, 4'b1111);
     check(!err);
     t2 = $realtime;
-    check((t2 - t1) > 1000.0);
+    check((t2 - t1) < 1000.0);
 
     poll_rx(found);
     check(found);
@@ -295,6 +317,39 @@ module tb_uart_apb();
     check(rd[7:0] == 8'hFF);
     apb_read(STATUS);
     check(rd[6] == 1'b0);
+
+    // --- FIFO burst: queued bytes without stalling the APB bus ---
+    // A slow line rate makes the FIFO visibly fill while the bus keeps moving.
+    apb_write(BAUD_DIV, 32'd5208, 4'b1111);
+    apb_write(TXDATA, 32'h0000_00A1, 4'b1111);
+    apb_write(TXDATA, 32'h0000_00B2, 4'b1111);
+    apb_write(TXDATA, 32'h0000_00C3, 4'b1111);
+    apb_write(TXDATA, 32'h0000_00D4, 4'b1111);
+    apb_read(FIFO_STATUS);
+    check(rd[4:0] >= 5'd2);          // bytes still queued for the wire
+
+    poll_rx(found);
+    apb_read(RXDATA);
+    check(found && (rd[7:0] == 8'hA1));
+    poll_rx(found);
+    apb_read(RXDATA);
+    check(found && (rd[7:0] == 8'hB2));
+    poll_rx(found);
+    apb_read(RXDATA);
+    check(found && (rd[7:0] == 8'hC3));
+    poll_rx(found);
+    apb_read(RXDATA);
+    check(found && (rd[7:0] == 8'hD4));
+
+    // Watermark register readback (both halves written with 4'b0011).
+    apb_write(FIFO_WMARK, 32'h0000_0201, 4'b0011);
+    apb_read(FIFO_WMARK);
+    check(rd == 32'h0000_0201);
+
+    // Restore the default line rate and watermarks for the remaining tests.
+    apb_write(BAUD_DIV, 32'd434, 4'b1111);
+    apb_write(FIFO_WMARK, 32'h0000_0100, 4'b0011);
+    repeat (10) @(posedge PCLK);
 
     // --- RX interrupt through INT_EN ---
     apb_write(INT_EN, 32'h0000_0001, 4'b1111);
@@ -342,6 +397,23 @@ module tb_uart_apb();
     check(err);
     apb_write(12'h001, 32'h0000_0001, 4'b1111);
     check(err);
+
+    // --- Per-bit W1C error clearing ---
+    // A parity error and a framing error accumulate independently.
+    send_rx_frame(8'h55, 1'b1);       // wrong parity -> parity error
+    repeat (20) @(posedge PCLK);
+    send_rx_bad_stop(8'h55, 1'b0);    // correct parity, low stop -> framing
+    repeat (20) @(posedge PCLK);
+    apb_read(ERROR);
+    check(rd[3:0] == 4'b0011);
+    apb_read(RXDATA);                 // drain the parity-error byte
+    apb_read(RXDATA);                 // drain the framing-error byte
+    apb_write(ERROR, 32'h0000_0001, 4'b0001);
+    apb_read(ERROR);
+    check(rd[3:0] == 4'b0010);        // clearing framing leaves parity set
+    apb_write(ERROR, 32'h0000_0002, 4'b0001);
+    apb_read(ERROR);
+    check(rd[3:0] == 4'b0000);
 
     // --- Protocol monitor ---
     check(protocol_errors == 0);

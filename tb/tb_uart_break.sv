@@ -29,13 +29,13 @@ module tb_uart_break();
   logic framing_error, parity_error, overrun_error, break_detect, rxd;
   logic baud_x16_tick;
   logic [11:0] x16_cnt;
-  logic clr_errors;
+  logic [3:0] clr_errors;
 
   // Clear sticky error flags (W1C)
   task clear_errors();
-    clr_errors = 1'b1;
+    clr_errors = 4'b1111;
     @(posedge clk);
-    clr_errors = 1'b0;
+    clr_errors = 4'b0;
   endtask
 
   // Wait for rx_valid with timeout; returns 0 on timeout
@@ -212,7 +212,7 @@ module tb_uart_break();
     // ======================================================================
     // Reset + Initialize
     // ======================================================================
-    rst_n = 1'b0; rxd = 1'b1; rx_ready = 1'b0; clr_errors = 1'b0;
+    rst_n = 1'b0; rxd = 1'b1; rx_ready = 1'b0; clr_errors = 4'b0;
     cfg_data_bits = 3'd3; cfg_parity = PARITY_EVEN; cfg_stop_bits = STOP_1;
     wait_clks(10); rst_n = 1'b1; wait_clks(10);
     clear_errors();

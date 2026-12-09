@@ -4,8 +4,10 @@
 // Covers all nine documented divisors at 50 MHz:
 //   9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 3M
 //
-// Each rate runs 3 parity modes x 3 stop-bit modes x 3 byte values
-// (0x00, 0xFF, 0x55) = 243 loopback transfers.
+// Each rate runs 4 data widths x 3 parity modes x 3 stop-bit modes x 3 byte
+// values = 108 loopback transfers, 972 in total. Sweeping the data width here
+// closes the baud x data-width cross coverage that the full run only partially
+// hits.
 //
 // This test exists because the original suite covered only 9600, 57600,
 // and 115200. The 460800 and 921600 configurations exposed the short
@@ -31,8 +33,9 @@ module tb_uart_rates();
   logic framing_error, parity_error, overrun_error, break_detect;
   logic irq;
   logic int_en_rx, int_en_tx, int_en_err;
-  logic clr_errors;
+  logic [3:0] clr_errors;
   logic txd, rxd;
+  logic [4:0] tx_fifo_count, rx_fifo_count;
 
   uart_top #(.CLK_FREQ(CLK_FREQ)) u_uart (
     .clk, .rst_n,
@@ -41,7 +44,9 @@ module tb_uart_rates();
     .rx_data, .rx_valid, .rx_ready, .rx_busy,
     .framing_error, .parity_error, .overrun_error, .break_detect,
     .irq, .int_en_rx, .int_en_tx, .int_en_err,
-    .clr_errors, .txd, .rxd
+    .clr_errors, .txd, .rxd,
+    .cfg_tx_wmark(5'd0), .cfg_rx_wmark(5'd1),
+    .tx_fifo_count, .rx_fifo_count
   );
 
   assign rxd = txd;
@@ -57,7 +62,7 @@ module tb_uart_rates();
     rst_n      = 1'b0;
     tx_valid   = 1'b0;
     rx_ready   = 1'b1;
-    clr_errors = 1'b0;
+    clr_errors = 4'b0;
     int_en_rx  = 1'b0;
     int_en_tx  = 1'b0;
     int_en_err = 1'b0;
@@ -73,9 +78,9 @@ module tb_uart_rates();
 
     // Clear stale rx_valid and sticky error flags before the frame.
     rx_ready   = 1'b1;
-    clr_errors = 1'b1;
+    clr_errors = 4'b1111;
     @(posedge clk);
-    clr_errors = 1'b0;
+    clr_errors = 4'b0;
     rx_ready   = 1'b0;
 
     timeout = 200000;
@@ -120,9 +125,36 @@ module tb_uart_rates();
 
   integer rates[9];
   logic [7:0] values[3];
-  integer r, p, s, i;
+  // Per-width mask so the stimulus keeps the data bits the frame can carry.
+  // Icarus support for aggregate literals is uneven, so assign them one by one.
+  logic [7:0] DATA_MASK[4];
+  integer r, p, s, d, i;
   integer pass_cnt, fail_cnt;
   logic ok;
+
+  // ---------------------------------------------------------------------------
+  // Functional coverage: sweeps all nine divisors across four data widths
+  // ---------------------------------------------------------------------------
+  // The monitor clears its counters on reset, and this testbench resets the
+  // DUT for every configuration, so give the monitor a power-on reset of its
+  // own; otherwise only the final configuration would be counted.
+  logic fcov_rst_n;
+
+  initial begin
+    fcov_rst_n = 1'b0;
+    #1;
+    fcov_rst_n = 1'b1;
+  end
+
+  uart_fcov u_fcov (
+    .clk, .rst_n(fcov_rst_n),
+    .cfg_data_bits, .cfg_parity, .cfg_stop_bits, .cfg_baud_div,
+    .tx_data, .tx_valid, .tx_ready, .tx_busy,
+    .rx_data, .rx_valid, .rx_ready, .rx_busy,
+    .framing_error, .parity_error, .overrun_error, .break_detect,
+    .irq,
+    .int_en_rx, .int_en_tx, .int_en_err
+  );
 
   initial begin
     rates[0]  = 5208;  // 9600
@@ -139,27 +171,34 @@ module tb_uart_rates();
     values[1] = 8'hFF;
     values[2] = 8'h55;
 
+    DATA_MASK[0] = 8'h1F;   // 5 data bits
+    DATA_MASK[1] = 8'h3F;   // 6
+    DATA_MASK[2] = 8'h7F;   // 7
+    DATA_MASK[3] = 8'hFF;   // 8
+
     pass_cnt = 0;
     fail_cnt = 0;
 
-    $display("=== UART RATE REGRESSION (9 rates x 3 parity x 3 stop x 3 values) ===");
+    $display("=== UART RATE REGRESSION (9 rates x 4 widths x 3 parity x 3 stop x 3 values) ===");
 
     reset_dut();
 
     for (r = 0; r < 9; r = r + 1) begin
-      for (p = 0; p < 3; p = p + 1) begin
-        for (s = 0; s < 3; s = s + 1) begin
-          cfg_baud_div  = rates[r];
-          cfg_data_bits = 3'd3;  // 8 data bits
-          cfg_parity    = p[1:0];
-          cfg_stop_bits = s[1:0];
-          reset_dut();
-          wait_clks(100);
+      for (d = 0; d < 4; d = d + 1) begin
+        for (p = 0; p < 3; p = p + 1) begin
+          for (s = 0; s < 3; s = s + 1) begin
+            cfg_baud_div  = rates[r];
+            cfg_data_bits = d[2:0];
+            cfg_parity    = p[1:0];
+            cfg_stop_bits = s[1:0];
+            reset_dut();
+            wait_clks(100);
 
-          for (i = 0; i < 3; i = i + 1) begin
-            send_check(values[i], ok);
-            if (ok) pass_cnt = pass_cnt + 1;
-            else    fail_cnt = fail_cnt + 1;
+            for (i = 0; i < 3; i = i + 1) begin
+              send_check(values[i] & DATA_MASK[d], ok);
+              if (ok) pass_cnt = pass_cnt + 1;
+              else    fail_cnt = fail_cnt + 1;
+            end
           end
         end
       end

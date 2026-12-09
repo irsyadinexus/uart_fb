@@ -67,9 +67,10 @@ module uart_rx (
   // ---------------------------------------------------------------------------
   // Error Clear (W1C - Write-1-to-Clear)
   // ---------------------------------------------------------------------------
-  // Pulse clr_errors high for one cycle to clear all sticky error flags.
-  // Software typically drives this from a register write decode.
-  input  logic       clr_errors,      // W1C strobe: clear all error flags
+  // One strobe bit per sticky flag (per-bit W1C):
+  //   [0] framing_error, [1] parity_error, [2] overrun_error, [3] break_detect
+  // Software drives this from a register write decode.
+  input  logic [3:0] clr_errors,      // Per-bit W1C strobe
 
   // ---------------------------------------------------------------------------
   // Serial Input
@@ -283,12 +284,12 @@ module uart_rx (
       end
 
       RX_START_WAIT: begin
-        // The glitch filter has already validated the start (3 of 4 samples low).
-        // Proceed unconditionally to DATA. The start bit may be short
-        // (if TX_START is misaligned with baud_tick), but the half-bit wait
-        // still provides the correct timing base for subsequent bit samples.
+        // Centre of the start bit: re-check that the line is still low. A
+        // pulse that has already returned high is a false start, so abort
+        // instead of deserialising noise as a frame.
         if (sample_center) begin
-          next_state = RX_DATA;
+          if (rxd_sampled) next_state = RX_IDLE;
+          else             next_state = RX_DATA;
         end
       end
 
@@ -414,16 +415,14 @@ module uart_rx (
       overrun_error <= 1'b0;
       break_detect   <= 1'b0;
     end else begin
-      // Error flags are sticky (W1C): once set they stay high until
-      // explicitly cleared by pulsing clr_errors high for one cycle.
-      // This ensures software/consumers can poll them reliably without
-      // race conditions from frame timing.
-      if (clr_errors) begin
-        framing_error <= 1'b0;
-        parity_error  <= 1'b0;
-        overrun_error <= 1'b0;
-        break_detect  <= 1'b0;
-      end
+      // Error flags are sticky (per-bit W1C): a flag stays high until the
+      // matching clr_errors bit is asserted. Independent bits let software
+      // acknowledge one error without losing the others, and every clear is
+      // placed before the set logic below so a same-cycle set still wins.
+      if (clr_errors[0]) framing_error <= 1'b0;
+      if (clr_errors[1]) parity_error  <= 1'b0;
+      if (clr_errors[2]) overrun_error <= 1'b0;
+      if (clr_errors[3]) break_detect  <= 1'b0;
 
       // Break detection: RX line held low for >= BREAK_THRESHOLD_TICKS
       // x16 ticks (~12.5 bit periods). The condition fires on each x16

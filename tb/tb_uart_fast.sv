@@ -19,11 +19,13 @@ module tb_uart_fast();
   logic framing_error, parity_error, overrun_error, break_detect, txd, rxd;
   logic irq;
   logic int_en_rx, int_en_tx, int_en_err;
-  logic clr_errors;  // W1C: pulse high to clear sticky error flags
+  logic [3:0] clr_errors;  // W1C: pulse high to clear sticky error flags
+  logic [4:0] cfg_tx_wmark = 5'd0, cfg_rx_wmark = 5'd1;
+  logic [4:0] tx_fifo_count, rx_fifo_count;
 
   uart_top #(.CLK_FREQ(CLK_FREQ)) u_uart (.*);
   assign rxd = txd;
-  assign clr_errors = 1'b0;
+  assign clr_errors = 4'b0;
 
   initial begin
     $dumpfile("tb_uart_fast.vcd");

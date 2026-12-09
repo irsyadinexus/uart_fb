@@ -63,6 +63,8 @@ module tb_uart_axi();
   localparam logic [11:0] FORMAT   = 12'h014;
   localparam logic [11:0] ERROR    = 12'h018;
   localparam logic [11:0] ID       = 12'h01C;
+  localparam logic [11:0] FIFO_WMARK  = 12'h020;
+  localparam logic [11:0] FIFO_STATUS = 12'h024;
 
   uart_axi #(
     .CLK_FREQ (CLK_FREQ)
@@ -89,6 +91,7 @@ module tb_uart_axi();
   logic [1:0]  wr_resp;
   logic        found;
   logic        ok;
+  logic        held_ok;
   logic        aw_done, w_done, b_done;
   logic        ar_done, r_done;
   logic        aw_hold, w_hold, b_hold, ar_hold, r_hold;
@@ -196,6 +199,150 @@ module tb_uart_axi();
     @(negedge ACLK);
   endtask
 
+  // Write with the response backpressured: BREADY stays low for four cycles
+  // after BVALID appears, so the slave must hold BVALID and BRESP stable.
+  task axi_write_bp(
+    input  logic [11:0] addr,
+    input  logic [31:0] data,
+    input  logic [3:0]  strb,
+    output logic [1:0]  resp,
+    output logic        held_ok
+  );
+    integer n;
+    @(negedge ACLK);
+    AWADDR  = addr;
+    AWPROT  = 3'b0;
+    AWVALID = 1'b1;
+    WDATA   = data;
+    WSTRB   = strb;
+    WVALID  = 1'b1;
+    BREADY  = 1'b0;              // backpressure from the master side
+    aw_hold = 1'b0;
+    w_hold  = 1'b0;
+    held_ok = 1'b1;
+    #1;
+    if (AWVALID && AWREADY) aw_hold = 1'b1;
+    if (WVALID && WREADY)   w_hold  = 1'b1;
+
+    while (!BVALID) begin
+      @(negedge ACLK);
+      if (aw_hold) begin AWVALID = 1'b0; aw_hold = 1'b0; end
+      if (w_hold)  begin WVALID  = 1'b0; w_hold  = 1'b0; end
+      if (AWVALID && AWREADY) aw_hold = 1'b1;
+      if (WVALID && WREADY)   w_hold  = 1'b1;
+    end
+
+    resp = BRESP;
+    for (n = 0; n < 4; n = n + 1) begin
+      @(negedge ACLK);
+      if (!BVALID || (BRESP !== resp)) held_ok = 1'b0;
+    end
+
+    BREADY = 1'b1;
+    @(negedge ACLK);             // response completes on the edge in between
+    BREADY  = 1'b0;
+    AWVALID = 1'b0;
+    WVALID  = 1'b0;
+    @(negedge ACLK);
+  endtask
+
+  // Read with the response backpressured: RREADY stays low for four cycles
+  // after RVALID appears, so RDATA and RRESP must stay stable.
+  task axi_read_bp(
+    input  logic [11:0] addr,
+    output logic [31:0] data,
+    output logic [1:0]  resp,
+    output logic        held_ok
+  );
+    integer n;
+    @(negedge ACLK);
+    ARADDR  = addr;
+    ARPROT  = 3'b0;
+    ARVALID = 1'b1;
+    RREADY  = 1'b0;
+    ar_hold = 1'b0;
+    held_ok = 1'b1;
+    #1;
+    if (ARVALID && ARREADY) ar_hold = 1'b1;
+
+    while (!RVALID) begin
+      @(negedge ACLK);
+      if (ar_hold) begin ARVALID = 1'b0; ar_hold = 1'b0; end
+      if (ARVALID && ARREADY) ar_hold = 1'b1;
+    end
+
+    data = RDATA;
+    resp = RRESP;
+    for (n = 0; n < 4; n = n + 1) begin
+      @(negedge ACLK);
+      if (!RVALID || (RDATA !== data) || (RRESP !== resp)) held_ok = 1'b0;
+    end
+
+    RREADY  = 1'b1;
+    @(negedge ACLK);
+    RREADY  = 1'b0;
+    ARVALID = 1'b0;
+    @(negedge ACLK);
+  endtask
+
+  // Read and write issued together: the slave must accept both and return one
+  // response on each channel, in either order.
+  task axi_concurrent(
+    output logic [1:0]  bresp_o,
+    output logic [1:0]  rresp_o,
+    output logic [31:0] rdata_o
+  );
+    logic [1:0]  bs, rs;
+    logic [31:0] rdv;
+    logic        b_done_c, r_done_c;
+    @(negedge ACLK);
+    ARADDR  = ID;
+    ARPROT  = 3'b0;
+    ARVALID = 1'b1;
+    AWADDR  = INT_EN;
+    AWPROT  = 3'b0;
+    AWVALID = 1'b1;
+    WDATA   = 32'h0;
+    WSTRB   = 4'b1111;
+    WVALID  = 1'b1;
+    BREADY  = 1'b1;
+    RREADY  = 1'b1;
+    aw_hold = 1'b0;
+    w_hold  = 1'b0;
+    ar_hold = 1'b0;
+    b_done_c = 1'b0;
+    r_done_c = 1'b0;
+    bs = OKAY;
+    rs = OKAY;
+    #1;
+    if (AWVALID && AWREADY) aw_hold = 1'b1;
+    if (WVALID && WREADY)   w_hold  = 1'b1;
+    if (ARVALID && ARREADY) ar_hold = 1'b1;
+
+    while (!(b_done_c && r_done_c)) begin
+      @(negedge ACLK);
+      if (aw_hold) begin AWVALID = 1'b0; aw_hold = 1'b0; end
+      if (w_hold)  begin WVALID  = 1'b0; w_hold  = 1'b0; end
+      if (ar_hold) begin ARVALID = 1'b0; ar_hold = 1'b0; end
+      if (AWVALID && AWREADY) aw_hold = 1'b1;
+      if (WVALID && WREADY)   w_hold  = 1'b1;
+      if (ARVALID && ARREADY) ar_hold = 1'b1;
+      if (!b_done_c && BVALID && BREADY) begin
+        bs = BRESP; b_done_c = 1'b1;
+      end
+      if (!r_done_c && RVALID && RREADY) begin
+        rs = RRESP; rdv = RDATA; r_done_c = 1'b1;
+      end
+    end
+
+    BREADY = 1'b0;
+    RREADY = 1'b0;
+    @(negedge ACLK);
+    bresp_o = bs;
+    rresp_o = rs;
+    rdata_o = rdv;
+  endtask
+
   task axi_read(
     input logic [11:0] addr,
     output logic [31:0] data,
@@ -277,15 +424,34 @@ module tb_uart_axi();
     integer i;
     drive_rx  = 1'b1;
     rxd_drive = 1'b0;
-    repeat (448) @(posedge ACLK);
+    repeat (434) @(posedge ACLK);
     for (i = 0; i < 8; i = i + 1) begin
       rxd_drive = data[i];
-      repeat (448) @(posedge ACLK);
+      repeat (434) @(posedge ACLK);
     end
     rxd_drive = parity_bit;
-    repeat (448) @(posedge ACLK);
+    repeat (434) @(posedge ACLK);
     rxd_drive = 1'b1;
-    repeat (448) @(posedge ACLK);
+    repeat (434) @(posedge ACLK);
+    drive_rx  = 1'b0;
+    rxd_drive = 1'b1;
+  endtask
+
+  // Same frame as send_rx_frame, but the stop bit is held low for one bit
+  // period so the receiver reports a framing error.
+  task send_rx_bad_stop(input logic [7:0] data, input logic parity_bit);
+    integer i;
+    drive_rx  = 1'b1;
+    rxd_drive = 1'b0;
+    repeat (434) @(posedge ACLK);
+    for (i = 0; i < 8; i = i + 1) begin
+      rxd_drive = data[i];
+      repeat (434) @(posedge ACLK);
+    end
+    rxd_drive = parity_bit;
+    repeat (434) @(posedge ACLK);
+    rxd_drive = 1'b0;
+    repeat (434) @(posedge ACLK);
     drive_rx  = 1'b0;
     rxd_drive = 1'b1;
   endtask
@@ -442,7 +608,8 @@ module tb_uart_axi();
 
     wait_tx_ready();
 
-    // --- Back-to-back TX writes: the second response waits for tx_ready ---
+    // --- Back-to-back TX writes: the FIFO absorbs the second byte, so the
+    //     second response completes without waiting for the line ---
     axi_write(FORMAT, 32'h0000_000B, 4'b1111, wr_resp);
     check(wr_resp == OKAY);
     t0 = $realtime;
@@ -452,7 +619,7 @@ module tb_uart_axi();
     axi_write(TXDATA, 32'h0000_00FF, 4'b1111, wr_resp);
     check(wr_resp == OKAY);
     t2 = $realtime;
-    check((t2 - t1) > 1000.0);
+    check((t2 - t1) < 1000.0);
 
     poll_rx(found);
     check(found);
@@ -466,6 +633,39 @@ module tb_uart_axi();
     check(rd[6] == 1'b0);
 
     wait_tx_ready();
+
+    // --- FIFO burst: queued bytes without stalling the AXI bus ---
+    // A slow line rate makes the FIFO visibly fill while the bus keeps moving.
+    axi_write(BAUD_DIV, 32'd5208, 4'b1111, wr_resp);
+    axi_write(TXDATA, 32'h0000_00A1, 4'b1111, wr_resp);
+    axi_write(TXDATA, 32'h0000_00B2, 4'b1111, wr_resp);
+    axi_write(TXDATA, 32'h0000_00C3, 4'b1111, wr_resp);
+    axi_write(TXDATA, 32'h0000_00D4, 4'b1111, wr_resp);
+    axi_read(FIFO_STATUS, rd, rd_resp);
+    check(rd[4:0] >= 5'd2);          // bytes still queued for the wire
+
+    poll_rx(found);
+    axi_read(RXDATA, rd, rd_resp);
+    check(found && (rd[7:0] == 8'hA1));
+    poll_rx(found);
+    axi_read(RXDATA, rd, rd_resp);
+    check(found && (rd[7:0] == 8'hB2));
+    poll_rx(found);
+    axi_read(RXDATA, rd, rd_resp);
+    check(found && (rd[7:0] == 8'hC3));
+    poll_rx(found);
+    axi_read(RXDATA, rd, rd_resp);
+    check(found && (rd[7:0] == 8'hD4));
+
+    // Watermark register readback (both halves written with 4'b0011).
+    axi_write(FIFO_WMARK, 32'h0000_0201, 4'b0011, wr_resp);
+    axi_read(FIFO_WMARK, rd, rd_resp);
+    check(rd == 32'h0000_0201);
+
+    // Restore the default line rate and watermarks for the remaining tests.
+    axi_write(BAUD_DIV, 32'd434, 4'b1111, wr_resp);
+    axi_write(FIFO_WMARK, 32'h0000_0100, 4'b0011, wr_resp);
+    repeat (10) @(posedge ACLK);
 
     // --- RX interrupt through INT_EN ---
     axi_write(INT_EN, 32'h0000_0001, 4'b1111, wr_resp);
@@ -531,6 +731,31 @@ module tb_uart_axi();
     check(found);
     axi_read(RXDATA, rd, rd_resp);
     check(rd[7:0] == 8'h5A);
+
+    // --- Per-bit W1C error clearing ---
+    // A parity error and a framing error accumulate independently.
+    send_rx_frame(8'h55, 1'b1);       // wrong parity -> parity error
+    repeat (20) @(posedge ACLK);
+    send_rx_bad_stop(8'h55, 1'b0);    // correct parity, low stop -> framing
+    repeat (20) @(posedge ACLK);
+    axi_read(ERROR, rd, rd_resp);
+    check(rd[3:0] == 4'b0011);
+    axi_read(RXDATA, rd, rd_resp);    // drain the parity-error byte
+    axi_read(RXDATA, rd, rd_resp);    // drain the framing-error byte
+    axi_write(ERROR, 32'h0000_0001, 4'b0001, wr_resp);
+    axi_read(ERROR, rd, rd_resp);
+    check(rd[3:0] == 4'b0010);        // clearing framing leaves parity set
+    axi_write(ERROR, 32'h0000_0002, 4'b0001, wr_resp);
+    axi_read(ERROR, rd, rd_resp);
+    check(rd[3:0] == 4'b0000);
+
+    // --- Response backpressure and concurrent read/write ---
+    axi_write_bp(INT_EN, 32'h0000_0000, 4'b1111, wr_resp, held_ok);
+    check(held_ok && (wr_resp == OKAY));
+    axi_read_bp(ID, rd, rd_resp, held_ok);
+    check(held_ok && (rd_resp == OKAY) && (rd == 32'h5541_5254));
+    axi_concurrent(wr_resp, rd_resp, rd);
+    check((wr_resp == OKAY) && (rd_resp == OKAY) && (rd == 32'h5541_5254));
 
     // --- Protocol monitor ---
     check(axi_errors == 0);

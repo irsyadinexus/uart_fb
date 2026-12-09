@@ -21,14 +21,16 @@ module tb_uart_parity_loopback();
   logic framing_error, parity_error, overrun_error, break_detect, txd, rxd;
   logic irq;
   logic int_en_rx, int_en_tx, int_en_err;
-  logic clr_errors;  // W1C: pulse high to clear sticky error flags
+  logic [3:0] clr_errors;  // W1C: pulse high to clear sticky error flags
+  logic [4:0] cfg_tx_wmark = 5'd0, cfg_rx_wmark = 5'd1;
+  logic [4:0] tx_fifo_count, rx_fifo_count;
 
   // Loopback with error injection (invert rxd when inject_err asserted)
   logic inject_err;
   assign rxd = inject_err ? ~txd : txd;
 
   uart_top #(.CLK_FREQ(CLK_FREQ)) u_uart (.*);
-  assign clr_errors = 1'b0;
+  assign clr_errors = 4'b0;
 
   initial clk = 0;
   always #10 clk = ~clk;
